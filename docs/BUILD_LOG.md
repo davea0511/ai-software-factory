@@ -40,7 +40,7 @@ Added `/etc/cron.d/factory`. The 5-minute healthcheck is active and was verified
 
 ## 2026-12-16, 11:09 PM MT — Post-Checkpoint-3 Step 1
 
-Opened a pull request for David's review (not merged) covering:
+Opened pull request https://github.com/davea0511/ai-software-factory/pull/1 for David's review (not merged) covering:
 
 - `factory_runner.py` and `gatekeeper.py`, with unit tests for `/healthz`, HMAC (`202` vs `401`/`403`), SQLite init and idempotency, WIP / human-gate behavior, and Telegram `CHANGE_ME` skips.
 - `PROJECT_STATE.yaml`, `FACTORY_BUILD.md`, and `docs/runbooks/devops-runbook.md` updated to the as-built VPS, plus the "Post-Launch / Deferred Until System Is Live" checklist.
