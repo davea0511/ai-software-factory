@@ -58,6 +58,6 @@ The runner is deployed to `/srv/factory/` on `thetick`. `/srv/factory/.env` is p
 
 Direct Vikunja → runner webhook delivery is on. Vikunja compose sets `VIKUNJA_OUTGOINGREQUESTS_ALLOWNONROUTABLEIPS: "true"`. A narrow csf rule allows `tcp|in|d=8001|s=172.18.0.0/16`. `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. Track B webhook #2 points at `http://172.18.0.1:8001/webhooks/vikunja` and was verified live: HTTP 202, valid HMAC, SQLite and git state tracking, and a real Telegram gate alert at 8:05 AM MT.
 
-This change aligns all 18 Vikunja column titles in `gatekeeper.py` with the live boards and fixes `bucket_task_count` so the WIP backup count reads `GET /projects/{id}/views/{view}/tasks`. Vikunja v2.8.0 `GET .../buckets` always returns `count: 0`. An empty bucket may omit `tasks`; that counts as zero.
+Pull request https://github.com/davea0511/ai-software-factory/pull/2 aligns all 18 Vikunja column titles in `gatekeeper.py` with the live boards and fixes `bucket_task_count` so the WIP backup count reads `GET /projects/{id}/views/{view}/tasks`. Vikunja v2.8.0 `GET .../buckets` always returns `count: 0`. An empty bucket may omit `tasks`; that counts as zero.
 
 `python3 -m unittest discover -s tests -v`: 23 tests passed.
