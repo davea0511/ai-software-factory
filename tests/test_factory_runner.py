@@ -159,8 +159,8 @@ class SqliteIdempotencyTests(unittest.TestCase):
                 telegram_chat_id="",
             )
             app = create_app(settings)
-            body = task_body(stage="02. PRD", when="2026-12-16T20:00:00Z")
-            again = task_body(stage="02. PRD", when="2026-12-16T20:05:00Z")
+            body = task_body(stage="02. Modular PRD Drafting", when="2026-12-16T20:00:00Z")
+            again = task_body(stage="02. Modular PRD Drafting", when="2026-12-16T20:05:00Z")
             with TestClient(app) as client:
                 first = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
                 duplicate = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
@@ -176,7 +176,7 @@ class SqliteIdempotencyTests(unittest.TestCase):
             state = read_state(repo)
             self.assertEqual(state["pre_effort_sha"], initial)
             self.assertEqual(state["post_effort_sha"], git_stdout(repo, "rev-parse", "HEAD~1"))
-            self.assertEqual(state["active_task"]["stage"], "02. PRD")
+            self.assertEqual(state["active_task"]["stage"], "02. Modular PRD Drafting")
             self.assertFalse(state["recovery_flags"]["needs_human_gate"])
             count = app.state.store.connect().execute("SELECT COUNT(*) FROM webhook_events").fetchone()[0]
             self.assertEqual(count, 2)
@@ -251,10 +251,17 @@ class TelegramPlaceholderTests(unittest.TestCase):
             def handler(request: httpx.Request) -> httpx.Response:
                 self.assertEqual(request.method, "GET")
                 self.assertEqual(request.headers["authorization"], "Bearer unit-test-token")
-                self.assertTrue(str(request.url).endswith("/projects/3/views/2/buckets"))
+                self.assertTrue(str(request.url).endswith("/projects/3/views/2/tasks"))
                 return httpx.Response(
                     200,
-                    json=[{"id": 8, "title": "05. Sub-MVP Build Queue", "count": 3}],
+                    json=[
+                        {
+                            "id": 8,
+                            "title": "05. Sub-MVP Build Queue",
+                            "count": 3,
+                            "tasks": [{"id": 1}, {"id": 2}, {"id": 3}],
+                        }
+                    ],
                 )
 
             http = httpx.Client(transport=httpx.MockTransport(handler))

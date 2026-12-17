@@ -36,38 +36,38 @@ logger = logging.getLogger("gatekeeper")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-# Column titles follow ARCHITECTURE.md, numbered to match the live board
-# column "05. Sub-MVP Build Queue". Match is case-insensitive and ignores
-# the numeric prefix, so "5. Sub-MVP Build Queue" hits the same stage.
+# Live Vikunja column titles. Track A is project 3 view 20. Track B is
+# project 4 view 24. Match is case-insensitive and ignores the numeric
+# prefix, so "5. Sub-MVP Build Queue" hits the same stage.
 TRACKS: dict[str, tuple[str, ...]] = {
     "A": (
-        "01. Raw Concept",
-        "02. Market Scan",
-        "03. ICP",
-        "04. Unit Economics",
-        "05. Feasibility",
-        "06. GTM",
-        "07. Risk/Legal",
-        "08. Human Go/No-Go",
-        "09. Graduated/Archived",
+        "01. Raw Concept & Thesis",
+        "02. Market & Competitor Wide Scan",
+        "03. ICP & Pain-Point Validation",
+        "04. Unit Economics & Pricing Stress-Test",
+        "05. Technical Feasibility & Moat Audit",
+        "06. Go-to-Market & Distribution Fit",
+        "07. Risk, Legal & Compliance Gate",
+        "08. Human Go/No-Go Review Gate",
+        "09. Graduated to PRD / Archived",
     ),
     "B": (
-        "01. Intake",
-        "02. PRD",
-        "03. Contract Lock",
-        "04. Human Sign-Off",
+        "01. Backlog & Idea Intake",
+        "02. Modular PRD Drafting",
+        "03. Contract & Schema Lock",
+        "04. Human Gate: Contract Sign-Off",
         "05. Sub-MVP Build Queue",
-        "06. Automated QA",
-        "07. Human Diff/Demo Gate",
-        "08. Merge & Deploy",
+        "06. Automated Verification & QA",
+        "07. Human Gate: Diff & Demo Review",
+        "08. Merged & Deployed",
         "09. Mandatory Staging Gate Approval & Release",
     ),
 }
 
 HUMAN_GATES = {
-    "08. Human Go/No-Go",
-    "04. Human Sign-Off",
-    "07. Human Diff/Demo Gate",
+    "08. Human Go/No-Go Review Gate",
+    "04. Human Gate: Contract Sign-Off",
+    "07. Human Gate: Diff & Demo Review",
     "09. Mandatory Staging Gate Approval & Release",
 }
 
@@ -440,7 +440,14 @@ class VikunjaClient:
         return payload if isinstance(payload, dict) else None
 
     def bucket_task_count(self, project_id: int, view_id: int, bucket_id: int) -> int | None:
-        payload = self._get(f"/projects/{project_id}/views/{view_id}/buckets")
+        """Count tasks already in one bucket.
+
+        Vikunja v2.8.0 ``GET /projects/{id}/views/{view}/buckets`` always
+        returns ``count: 0``. ``GET /projects/{id}/views/{view}/tasks``
+        returns the same bucket objects with a real ``count`` and a
+        ``tasks`` array. An empty bucket omits ``tasks``.
+        """
+        payload = self._get(f"/projects/{project_id}/views/{view_id}/tasks")
         rows: list = []
         if isinstance(payload, list):
             rows = payload
@@ -454,11 +461,15 @@ class VikunjaClient:
             if _positive_int(row.get("id")) != bucket_id:
                 continue
             count = row.get("count")
-            if isinstance(count, int):
+            if isinstance(count, int) and not isinstance(count, bool):
                 return count
+            # Missing or null ``tasks`` is an empty bucket, not an error.
+            if "tasks" not in row or row.get("tasks") is None:
+                return 0
             tasks = row.get("tasks")
             if isinstance(tasks, list):
                 return len(tasks)
+            return None
         return None
 
     def _get(self, path: str, params: dict | None = None) -> object | None:

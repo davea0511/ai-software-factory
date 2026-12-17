@@ -1,10 +1,10 @@
 project_id: "ai-software-factory"
 version: "2.2.0"
 sync_mode: "one_way_git_to_vikunja"
-pre_effort_utc: "2026-12-17T06:12:36Z"
-pre_effort_sha: "30d46543b2d299d7f509660fe7e497e2f72d3d08"
-post_effort_utc: "2026-12-17T06:24:48Z"
-post_effort_sha: "681d217cd121167a900c4333f9396391d3a41825"
+pre_effort_utc: "2026-12-17T15:08:52Z"
+pre_effort_sha: "1c1245a35503b74701ed9877dea536cd0a229a28"
+post_effort_utc: "2026-12-17T15:11:30Z"
+post_effort_sha: "805d1aa2bb632e380dea6296a9264600d831e920"
 
 recovery_flags:
   high_risk: false
@@ -18,7 +18,7 @@ recovery_flags:
 active_milestone:
   id: "M1-VPS-BOOTSTRAP"
   status: "IN_REVIEW"
-  step: "post-checkpoint-3-step-1"
+  step: "checkpoint-4"
   token_budget: 150000
   tokens_consumed: 0
   strike_count: 0
@@ -39,7 +39,7 @@ vps:
   public_url: "https://thetick.tail68a304.ts.net/"
   python: "3.11.13"
   vikunja: "2.8.0"
-  runner: "disabled"
+  runner: "active"
 
 deferred_until_live: "FACTORY_BUILD.md (Post-Launch / Deferred Until System Is Live)"
 
@@ -51,5 +51,4 @@ frozen_contracts:
 
 micro_pr_queue: []
 blockers:
-  - "runner disabled until this code is installed and .env placeholders are replaced"
   - "backup cron commented out pending age, rclone, BACKUP_AGE_PUBLIC_KEY, remote-r2, factory_state.db"

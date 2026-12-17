@@ -104,7 +104,7 @@ def task_body(
     task_id: int = 41,
     identifier: str = "FEAT-0001",
     title: str = "Implement Core Health Check Endpoint",
-    stage: str = "02. PRD",
+    stage: str = "02. Modular PRD Drafting",
     bucket_id: int = 8,
     project_id: int = 3,
     project_view_id: int = 2,

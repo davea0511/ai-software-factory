@@ -29,21 +29,49 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class StageMapTests(unittest.TestCase):
     def test_tracks_match_the_nine_step_boards(self) -> None:
-        self.assertEqual(len(TRACKS["A"]), 9)
-        self.assertEqual(len(TRACKS["B"]), 9)
-        self.assertEqual(TRACKS["B"][4], "05. Sub-MVP Build Queue")
+        self.assertEqual(
+            TRACKS["A"],
+            (
+                "01. Raw Concept & Thesis",
+                "02. Market & Competitor Wide Scan",
+                "03. ICP & Pain-Point Validation",
+                "04. Unit Economics & Pricing Stress-Test",
+                "05. Technical Feasibility & Moat Audit",
+                "06. Go-to-Market & Distribution Fit",
+                "07. Risk, Legal & Compliance Gate",
+                "08. Human Go/No-Go Review Gate",
+                "09. Graduated to PRD / Archived",
+            ),
+        )
+        self.assertEqual(
+            TRACKS["B"],
+            (
+                "01. Backlog & Idea Intake",
+                "02. Modular PRD Drafting",
+                "03. Contract & Schema Lock",
+                "04. Human Gate: Contract Sign-Off",
+                "05. Sub-MVP Build Queue",
+                "06. Automated Verification & QA",
+                "07. Human Gate: Diff & Demo Review",
+                "08. Merged & Deployed",
+                "09. Mandatory Staging Gate Approval & Release",
+            ),
+        )
         self.assertEqual(WIP_LIMITS, {"05. Sub-MVP Build Queue": 2})
         self.assertEqual(
             HUMAN_GATES,
             {
-                "08. Human Go/No-Go",
-                "04. Human Sign-Off",
-                "07. Human Diff/Demo Gate",
+                "08. Human Go/No-Go Review Gate",
+                "04. Human Gate: Contract Sign-Off",
+                "07. Human Gate: Diff & Demo Review",
                 "09. Mandatory Staging Gate Approval & Release",
             },
         )
         self.assertEqual(identify_stage("5. Sub-MVP Build Queue"), ("B", "05. Sub-MVP Build Queue"))
-        self.assertEqual(identify_stage("08. Human Go/No-Go"), ("A", "08. Human Go/No-Go"))
+        self.assertEqual(
+            identify_stage("08. Human Go/No-Go Review Gate"),
+            ("A", "08. Human Go/No-Go Review Gate"),
+        )
         self.assertIsNone(identify_stage("Backlog"))
 
 
@@ -138,30 +166,30 @@ class TransitionTests(unittest.TestCase):
                     "title": "Needs a person",
                     "identifier": "FEAT-0009",
                     "project_id": 4,
-                    "buckets": [{"id": 11, "title": "04. Human Sign-Off"}],
+                    "buckets": [{"id": 11, "title": "04. Human Gate: Contract Sign-Off"}],
                 }
             )
             self.assertEqual(result.action, "advanced")
             self.assertEqual(result.telegram, "sent")
             self.assertEqual(len(seen), 1)
-            self.assertIn(b"04. Human Sign-Off", seen[0])
+            self.assertIn(b"04. Human Gate: Contract Sign-Off", seen[0])
             state = read_state(repo)
             self.assertTrue(state["recovery_flags"]["needs_human_gate"])
             self.assertEqual(state["active_task"]["track"], "B")
-            self.assertEqual(state["active_task"]["stage"], "04. Human Sign-Off")
+            self.assertEqual(state["active_task"]["stage"], "04. Human Gate: Contract Sign-Off")
             self.assertEqual(state["pre_effort_sha"], initial)
             self.assertEqual(state["post_effort_sha"], git_stdout(repo, "rev-parse", "HEAD~1"))
             self.assertNotEqual(state["post_effort_utc"], "")
             subjects = git_subjects(repo)
             self.assertEqual(subjects[0], "factory: record post_effort_sha")
-            self.assertIn("04. Human Sign-Off", subjects[1])
+            self.assertIn("04. Human Gate: Contract Sign-Off", subjects[1])
             repeated = gate.handle_task(
                 {
                     "id": 9,
                     "title": "Needs a person",
                     "identifier": "FEAT-0009",
                     "project_id": 4,
-                    "buckets": [{"id": 11, "title": "04. Human Sign-Off"}],
+                    "buckets": [{"id": 11, "title": "04. Human Gate: Contract Sign-Off"}],
                 }
             )
             self.assertEqual(repeated.action, "unchanged")
@@ -192,6 +220,33 @@ class TransitionTests(unittest.TestCase):
             self.assertEqual(kinds, ["strike_1", "strike_2"])
             gate.close()
             store.close()
+
+
+class ViewTaskCountTests(unittest.TestCase):
+    def test_view_tasks_endpoint_treats_a_missing_tasks_key_as_empty(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.headers["authorization"], "Bearer unit-test-token")
+            self.assertTrue(str(request.url).endswith("/projects/4/views/24/tasks"))
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 8, "title": "05. Sub-MVP Build Queue", "count": 0},
+                    {"id": 12, "title": "01. Backlog & Idea Intake"},
+                    {"id": 13, "title": "06. Automated Verification & QA", "tasks": [{"id": 1}, {"id": 2}]},
+                ],
+            )
+
+        client = VikunjaClient(
+            "http://vikunja.test/api/v1",
+            "unit-test-token",
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        self.assertEqual(client.bucket_task_count(4, 24, 8), 0)
+        self.assertEqual(client.bucket_task_count(4, 24, 12), 0)
+        self.assertEqual(client.bucket_task_count(4, 24, 13), 2)
+        self.assertIsNone(client.bucket_task_count(4, 24, 99))
+        client.close()
 
 
 class VerifyOnlyTests(unittest.TestCase):
