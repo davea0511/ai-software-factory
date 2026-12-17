@@ -1,16 +1,81 @@
 # Software Factory Ops & DevOps Runbook
 
-Lean operational standards for the 6 GB KnownHost AlmaLinux VPS (4 vCPUs, 4 GB NVMe swap).
+Operations for `thetick`: AlmaLinux 8.10 OpenVZ, kernel 4.18, 6 CPU, 10 GB RAM, no swap (OpenVZ), 200 GB disk. Docker CE 29.10.2, Compose v5.8.1, overlay2, cgroupfs v1.
 
-## 1. Observability & Silent-Failure Alerting
-- Systemd `OnFailure=notify-telegram@%n.service` drop-in on `factory-runner.service`.
-- 5-minute stateful cron (`*/5 * * * * /srv/factory/bin/healthcheck.sh >/dev/null 2>&1`): checks `factory-runner.service`, Vikunja (`:3456/api/v1/info`), webhook port (`:8001/healthz`), available RAM (`< 800 MB`), and disk (`> 85%`). Alerts Telegram only on OK <-> CRITICAL transitions.
+Planning notes that mention a 6 GB box, NVMe swap, or Caddy are stale. Apache/DirectAdmin still owns 80/443 and must stay untouched. Ingress is Tailscale Serve on `https://thetick.tail68a304.ts.net/` (tailnet-only, Let's Encrypt).
 
-## 2. Backups, Disaster Recovery & Secrets Rotation
-- Nightly encrypted cron (`0 3 * * * /srv/factory/bin/backup_factory.sh >/dev/null 2>&1`): safe SQLite `.backup` of `factory_state.db`, Vikunja Postgres `pg_dump`, `/srv/factory/.env`, encrypted with `age`, pushed off-VPS via `rclone`, 14-day local retention.
-- Quarterly restore drill: decrypt with offline `age` key, `PRAGMA integrity_check;`, test Postgres restore in scratch container, dry-run `gatekeeper --verify-only`.
-- Rotate every 90 days: `VIKUNJA_API_TOKEN`, `VIKUNJA_WEBHOOK_SECRET`, `DEEPINFRA_API_KEY`, `ZAI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `MINIMAX_API_KEY` in `/srv/factory/.env` then `systemctl restart factory-runner.service`.
+| Public path | Upstream |
+| :--- | :--- |
+| `/` | `http://127.0.0.1:3456` (Vikunja) |
+| `/webhooks/vikunja` | `http://127.0.0.1:8001/webhooks/vikunja` (`factory_runner.py`) |
 
-## 3. CI/CD Promotion (Stage 09)
-- **VPS Containers:** `ops/bin/promote_vps.sh <repo_path> <service_dir> <health_url>` (pulls `main`, rebuilds, waits 15s, checks HTTP 200, auto-rolls back to previous SHA on failure).
-- **Static / Edge Sites:** Push to `main` triggers Cloudflare Pages/Workers deployment via GitHub Actions with Telegram notification.
+Deferred work, including backup encryption and the Telegram placeholder guards in the shell scripts, is the checklist [Post-Launch / Deferred Until System Is Live](../../FACTORY_BUILD.md#post-launch--deferred-until-system-is-live). Do not start it until the runner is actually in service.
+
+## 1. What is installed
+- Vikunja v2.8.0 + Postgres 16 in `/srv/factory/vikunja/docker-compose.yml`, `127.0.0.1:3456`, 200 MB memory caps, public registration off. Tokens are issued at `/api/v1/tokens`. Account material is in `/srv/factory/secrets/` (`0600`).
+- Python 3.11.13 and `/srv/factory/venv`. System Python 3.6.8 is unchanged.
+- `hermes` is a nologin system user. `/srv/factory/data` is `hermes:hermes` (SQLite lives here). `/srv/factory/.env` is `0600` and root-owned, still placeholders.
+- `factory-runner.service` is **disabled and inactive** until `factory_runner.py` / `gatekeeper.py` are copied into `/srv/factory/` and `.env` has real values. `notify-telegram@.service` and the `OnFailure=` drop-in are installed.
+- Unit contract: `ExecStart=/srv/factory/venv/bin/python3 /srv/factory/factory_runner.py`, `WorkingDirectory=/srv/factory`, `EnvironmentFile=/srv/factory/.env`. The process must run as `hermes` so it can create `/srv/factory/data/factory_state.db`.
+- `/srv/factory/bin/` holds `healthcheck.sh`, `backup_factory.sh`, and `promote_vps.sh` (`755`). `/srv/factory/backups/local` is `700`.
+
+Copy from this repo when enabling the runner (still do not enable the unit if any secret starts with `CHANGE_ME`):
+
+```bash
+install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py /srv/factory/
+systemctl enable --now factory-runner.service
+```
+
+`hermes` needs a non-interactive git identity and write access to `REPO_ROOT` (`/srv/projects/repo`) because stage moves commit only `PROJECT_STATE.yaml`.
+
+## 2. Environment
+
+`/srv/factory/.env` is loaded by systemd. The Python process does not read that file itself. Empty values and values that start with `CHANGE_ME` are placeholders.
+
+| Variable | Role |
+| :--- | :--- |
+| `VIKUNJA_WEBHOOK_SECRET` | HMAC-SHA256 key for `X-Vikunja-Signature` (hex of the raw body). Unusable secret -> HTTP 401. |
+| `VIKUNJA_API_URL` | API root, e.g. `http://127.0.0.1:3456/api/v1`. GET only, bearer token. |
+| `VIKUNJA_API_TOKEN` | `Authorization: Bearer` for Vikunja v2.8.0. |
+| `STATE_DB_PATH` | Default `/srv/factory/data/factory_state.db`. |
+| `REPO_ROOT` | Default `/srv/projects/repo`. |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Skipped by `gatekeeper.py` when empty or `CHANGE_ME...`. |
+| `HERMES_BOT_USERNAME` | Default `hermes-bot`. Those events return 202 and are not applied. |
+| `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Default `127.0.0.1` and `8001`. |
+
+Webhook results: missing signature or unusable secret -> **401**; signature present but wrong -> **403**; verified event -> **202** (duplicates and `hermes-bot` included). `GET /healthz` returns `{"status":"ok","service":"factory_runner"}`.
+
+Kanban position comes from `data.task.buckets`, not `task.bucket_id` (that field stays 0 on a column move). A positive bucket `limit` overrides the built-in WIP cap of 2 on `05. Sub-MVP Build Queue`. With no API token, the cap uses SQLite tasks the runner has already seen, which under-counts until the board has been observed or the token is set.
+
+Stage commits write `pre_effort_sha` as the parent HEAD, then a follow-up commit stores that first commit in `post_effort_sha`. A commit cannot contain its own hash. `HEAD~1` is the stage change.
+
+Dry-run after a restore (no commit, no Telegram):
+
+```bash
+set -a && source /srv/factory/.env && set +a
+/srv/factory/venv/bin/python3 /srv/factory/gatekeeper.py --verify-only
+```
+
+Repo tests, from a checkout with the venv packages installed:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## 3. Observability
+- `OnFailure=notify-telegram@%n.service` is attached to `factory-runner.service`.
+- `/etc/cron.d/factory` runs `*/5 * * * * /srv/factory/bin/healthcheck.sh`. The script checks the systemd unit, Vikunja `127.0.0.1:3456/api/v1/info`, `127.0.0.1:8001/healthz`, available RAM under 800 MB, and disk over 85%. It alerts only on OK <-> CRITICAL transitions.
+- While the runner unit is disabled, `:8001` fails and the cron state file stays `CRITICAL`. That failure was confirmed on the 8:25 PM MT manual run (Vikunja, RAM, and disk passed). It will not re-alert until the state flips back to OK.
+- `healthcheck.sh` still `curl`s Telegram whenever it decides to notify. It does **not** yet ignore `CHANGE_ME`. That guard is on the deferred checklist. With placeholder credentials the `curl` fails closed (`|| true`) and does not page anyone.
+
+## 4. Backups
+The 3 AM line in `/etc/cron.d/factory` is **commented out**. `backup_factory.sh` is installed but must not be scheduled until `age`, `rclone`, `BACKUP_AGE_PUBLIC_KEY`, the `remote-r2` remote, and a real `factory_state.db` owned by `hermes` are in place. The script today archives a SQLite `.backup`, a Vikunja `pg_dump`, and `/srv/factory/.env`. It does not yet archive `/srv/factory/secrets/`. Both gaps are on the deferred checklist.
+
+Rotation every 90 days, after the runner is live: `VIKUNJA_API_TOKEN`, `VIKUNJA_WEBHOOK_SECRET`, `DEEPINFRA_API_KEY`, `ZAI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `MINIMAX_API_KEY` in `/srv/factory/.env`, then `systemctl restart factory-runner.service`.
+
+Quarterly restore drill: decrypt with the offline `age` key, `PRAGMA integrity_check`, restore Postgres into a scratch container, then `gatekeeper.py --verify-only`.
+
+## 5. Promotion
+`ops/bin/promote_vps.sh <repo_path> <service_dir> <health_url>` fast-forwards `main`, runs `docker compose up -d --build`, waits 15 seconds, expects HTTP 200, and rolls back to the previous SHA on failure.
+
+Use it carefully on this VPS. There is no swap, Apache/DirectAdmin shares the box, and Vikunja is capped at 200 MB. A `--build` is a real image build. The script sends Telegram when both variables are non-empty; it does **not** yet treat `CHANGE_ME` as unset. That guard is deferred with the healthcheck change.
