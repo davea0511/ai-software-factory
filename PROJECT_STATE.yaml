@@ -4,7 +4,7 @@ sync_mode: "one_way_git_to_vikunja"
 pre_effort_utc: "2026-12-17T06:12:36Z"
 pre_effort_sha: "30d46543b2d299d7f509660fe7e497e2f72d3d08"
 post_effort_utc: "2026-12-17T06:24:48Z"
-post_effort_sha: ""
+post_effort_sha: "681d217cd121167a900c4333f9396391d3a41825"
 
 recovery_flags:
   high_risk: false
