@@ -9,17 +9,17 @@ Planning notes that mention a 6 GB box, NVMe swap, or Caddy are stale. Apache/Di
 | `/` | `http://127.0.0.1:3456` (Vikunja) |
 | `/webhooks/vikunja` | `http://127.0.0.1:8001/webhooks/vikunja` (`factory_runner.py`) |
 
-Deferred work, including backup encryption and the Telegram placeholder guards in the shell scripts, is the checklist [Post-Launch / Deferred Until System Is Live](../../FACTORY_BUILD.md#post-launch--deferred-until-system-is-live). Do not start it until the runner is actually in service.
+Deferred work, including backup encryption and the Telegram placeholder guards in the shell scripts, is the checklist [Post-Launch / Deferred Until System Is Live](../../FACTORY_BUILD.md#post-launch--deferred-until-system-is-live). The runner is in service. That checklist is still open, and the night backup stays commented out.
 
 ## 1. What is installed
 - Vikunja v2.8.0 + Postgres 16 in `/srv/factory/vikunja/docker-compose.yml`, `127.0.0.1:3456`, 200 MB memory caps, public registration off. Tokens are issued at `/api/v1/tokens`. Account material is in `/srv/factory/secrets/` (`0600`).
 - Python 3.11.13 and `/srv/factory/venv`. System Python 3.6.8 is unchanged.
-- `hermes` is a nologin system user. `/srv/factory/data` is `hermes:hermes` (SQLite lives here). `/srv/factory/.env` is `0600` and root-owned, still placeholders.
-- `factory-runner.service` is **disabled and inactive** until `factory_runner.py` / `gatekeeper.py` are copied into `/srv/factory/` and `.env` has real values. `notify-telegram@.service` and the `OnFailure=` drop-in are installed.
+- `hermes` is a nologin system user. `/srv/factory/data` is `hermes:hermes` (SQLite lives here). `/srv/factory/.env` is `0600` and root-owned. It holds the live Vikunja API token, webhook secret, and Telegram settings. Those values stay on the VPS.
+- `factory-runner.service` is **enabled and active**. `factory_runner.py` and `gatekeeper.py` are installed in `/srv/factory/`. `notify-telegram@.service` and the `OnFailure=` drop-in are installed.
 - Unit contract: `ExecStart=/srv/factory/venv/bin/python3 /srv/factory/factory_runner.py`, `WorkingDirectory=/srv/factory`, `EnvironmentFile=/srv/factory/.env`. The process must run as `hermes` so it can create `/srv/factory/data/factory_state.db`.
 - `/srv/factory/bin/` holds `healthcheck.sh`, `backup_factory.sh`, and `promote_vps.sh` (`755`). `/srv/factory/backups/local` is `700`.
 
-Copy from this repo when enabling the runner (still do not enable the unit if any secret starts with `CHANGE_ME`):
+Redeploy from this repo after a code change (leave the unit stopped if a secret still starts with `CHANGE_ME`):
 
 ```bash
 install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py /srv/factory/
@@ -41,11 +41,13 @@ systemctl enable --now factory-runner.service
 | `REPO_ROOT` | Default `/srv/projects/repo`. |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Skipped by `gatekeeper.py` when empty or `CHANGE_ME...`. |
 | `HERMES_BOT_USERNAME` | Default `hermes-bot`. Those events return 202 and are not applied. |
-| `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Default `127.0.0.1` and `8001`. |
+| `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Code default `127.0.0.1` and `8001`. On `thetick`, `.env` sets `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. The csf rule is `tcp|in|d=8001|s=172.18.0.0/16` (Docker bridge only). |
 
 Webhook results: missing signature or unusable secret -> **401**; signature present but wrong -> **403**; verified event -> **202** (duplicates and `hermes-bot` included). `GET /healthz` returns `{"status":"ok","service":"factory_runner"}`.
 
-Kanban position comes from `data.task.buckets`, not `task.bucket_id` (that field stays 0 on a column move). A positive bucket `limit` overrides the built-in WIP cap of 2 on `05. Sub-MVP Build Queue`. With no API token, the cap uses SQLite tasks the runner has already seen, which under-counts until the board has been observed or the token is set.
+Vikunja compose sets `VIKUNJA_OUTGOINGREQUESTS_ALLOWNONROUTABLEIPS: "true"` so the container can reach the host. Track B webhook #2 posts to `http://172.18.0.1:8001/webhooks/vikunja`. That delivery was verified live (HTTP 202, valid HMAC). Tailscale Serve still publishes `/webhooks/vikunja` on the tailnet for the same runner port.
+
+Kanban position comes from `data.task.buckets`, not `task.bucket_id` (that field stays 0 on a column move). A positive bucket `limit` overrides the built-in WIP cap of 2 on `05. Sub-MVP Build Queue`. With a token, the backup count is `GET /projects/{id}/views/{view}/tasks` (`GET .../buckets` reports `count: 0` on Vikunja v2.8.0). An empty bucket may omit `tasks`; that counts as zero. With no API token, the cap uses SQLite tasks the runner has already seen, which under-counts until the board has been observed or the token is set.
 
 Stage commits write `pre_effort_sha` as the parent HEAD, then a follow-up commit stores that first commit in `post_effort_sha`. A commit cannot contain its own hash. `HEAD~1` is the stage change.
 
@@ -65,7 +67,7 @@ python3 -m unittest discover -s tests -v
 ## 3. Observability
 - `OnFailure=notify-telegram@%n.service` is attached to `factory-runner.service`.
 - `/etc/cron.d/factory` runs `*/5 * * * * /srv/factory/bin/healthcheck.sh`. The script checks the systemd unit, Vikunja `127.0.0.1:3456/api/v1/info`, `127.0.0.1:8001/healthz`, available RAM under 800 MB, and disk over 85%. It alerts only on OK <-> CRITICAL transitions.
-- While the runner unit is disabled, `:8001` fails and the cron state file stays `CRITICAL`. That failure was confirmed on the 8:25 PM MT manual run (Vikunja, RAM, and disk passed). It will not re-alert until the state flips back to OK.
+- The runner is active. `/srv/factory/bin/healthcheck.sh` reports `OK`. The 8:25 PM MT Checkpoint 3 run was `CRITICAL` only while the unit was still disabled. That state has since flipped to `OK`.
 - `healthcheck.sh` still `curl`s Telegram whenever it decides to notify. It does **not** yet ignore `CHANGE_ME`. That guard is on the deferred checklist. With placeholder credentials the `curl` fails closed (`|| true`) and does not page anyone.
 
 ## 4. Backups

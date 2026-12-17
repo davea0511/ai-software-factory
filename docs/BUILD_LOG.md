@@ -49,3 +49,15 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/1 for 
 The runner is not installed on `thetick` by this change. `factory-runner.service` stays disabled until the files are copied in and `.env` placeholders are replaced.
 
 `python3 -m unittest discover -s tests -v`: 22 tests passed (healthz, HMAC 202/401/403, SQLite init and idempotency, WIP and human gates, Telegram placeholder skip, `gatekeeper.py --verify-only`).
+
+## 2026-12-17 (MT) — Checkpoint 4: runner live and live board titles
+
+Telegram alerts are configured on `@leanative_factory_bot` and verified end to end.
+
+The runner is deployed to `/srv/factory/` on `thetick`. `/srv/factory/.env` is populated with the live Vikunja API token, webhook secret, and Telegram settings. Those values are not recorded here. `factory-runner.service` is enabled and active. `/srv/factory/bin/healthcheck.sh` passes (`OK`).
+
+Direct Vikunja → runner webhook delivery is on. Vikunja compose sets `VIKUNJA_OUTGOINGREQUESTS_ALLOWNONROUTABLEIPS: "true"`. A narrow csf rule allows `tcp|in|d=8001|s=172.18.0.0/16`. `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. Track B webhook #2 points at `http://172.18.0.1:8001/webhooks/vikunja` and was verified live: HTTP 202, valid HMAC, SQLite and git state tracking, and a real Telegram gate alert at 8:05 AM MT.
+
+This change aligns all 18 Vikunja column titles in `gatekeeper.py` with the live boards and fixes `bucket_task_count` so the WIP backup count reads `GET /projects/{id}/views/{view}/tasks`. Vikunja v2.8.0 `GET .../buckets` always returns `count: 0`. An empty bucket may omit `tasks`; that counts as zero.
+
+`python3 -m unittest discover -s tests -v`: 23 tests passed.
