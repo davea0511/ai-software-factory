@@ -1,0 +1,249 @@
+"""Stage transitions, WIP, strikes, and the restore dry-run."""
+
+from __future__ import annotations
+
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+import httpx
+
+from gatekeeper import (
+    HUMAN_GATES,
+    TRACKS,
+    WIP_LIMITS,
+    Gatekeeper,
+    Settings,
+    StateStore,
+    TelegramClient,
+    VikunjaClient,
+    identify_stage,
+    main,
+)
+from tests.support import git_stdout, git_subjects, init_repo, read_state, temporary_env
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class StageMapTests(unittest.TestCase):
+    def test_tracks_match_the_nine_step_boards(self) -> None:
+        self.assertEqual(len(TRACKS["A"]), 9)
+        self.assertEqual(len(TRACKS["B"]), 9)
+        self.assertEqual(TRACKS["B"][4], "05. Sub-MVP Build Queue")
+        self.assertEqual(WIP_LIMITS, {"05. Sub-MVP Build Queue": 2})
+        self.assertEqual(
+            HUMAN_GATES,
+            {
+                "08. Human Go/No-Go",
+                "04. Human Sign-Off",
+                "07. Human Diff/Demo Gate",
+                "09. Mandatory Staging Gate Approval & Release",
+            },
+        )
+        self.assertEqual(identify_stage("5. Sub-MVP Build Queue"), ("B", "05. Sub-MVP Build Queue"))
+        self.assertEqual(identify_stage("08. Human Go/No-Go"), ("A", "08. Human Go/No-Go"))
+        self.assertIsNone(identify_stage("Backlog"))
+
+
+class TransitionTests(unittest.TestCase):
+    def test_sqlite_wip_blocks_the_third_task_and_skips_placeholder_telegram(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            init_repo(repo)
+            settings = Settings(
+                state_db_path=str(Path(tmp) / "factory_state.db"),
+                repo_root=str(repo),
+                telegram_bot_token="CHANGE_ME",
+                telegram_chat_id="99",
+            )
+            store = StateStore(settings.state_db_path)
+            store.init()
+            for task_id in (1, 2):
+                store.upsert_task(
+                    task_id,
+                    title=f"queued {task_id}",
+                    identifier=f"FEAT-{task_id}",
+                    project_id=3,
+                    track="B",
+                    stage="05. Sub-MVP Build Queue",
+                    bucket_id=8,
+                )
+            calls: list[str] = []
+
+            def explode(request: httpx.Request) -> httpx.Response:
+                calls.append(str(request.url))
+                raise AssertionError("outbound call")
+
+            http = httpx.Client(transport=httpx.MockTransport(explode))
+            gate = Gatekeeper(
+                settings,
+                store,
+                vikunja=VikunjaClient("http://127.0.0.1:3456/api/v1", "CHANGE_ME_token", http=http),
+                telegram=TelegramClient("CHANGE_ME", "99", http=http),
+            )
+            result = gate.handle_task(
+                {
+                    "id": 3,
+                    "title": "One too many",
+                    "identifier": "FEAT-0003",
+                    "project_id": 3,
+                    "buckets": [{"id": 8, "title": "05. Sub-MVP Build Queue", "project_view_id": 2}],
+                }
+            )
+            self.assertEqual(result.action, "wip_blocked")
+            self.assertTrue(result.committed)
+            self.assertEqual(result.telegram, "skipped")
+            self.assertEqual(calls, [])
+            state = read_state(repo)
+            self.assertTrue(state["recovery_flags"]["needs_human_gate"])
+            self.assertNotIn("active_task", state)
+            row = store.get_task(3)
+            self.assertIsNone(row["stage"])
+            self.assertEqual(store.count_tasks("B", "05. Sub-MVP Build Queue", exclude_task_id=3), 2)
+            gate.close()
+            store.close()
+
+    def test_human_gate_commits_project_state_and_sends_telegram(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            initial = init_repo(repo)
+            settings = Settings(
+                state_db_path=str(Path(tmp) / "factory_state.db"),
+                repo_root=str(repo),
+                telegram_bot_token="123456:unit",
+                telegram_chat_id="77",
+            )
+            store = StateStore(settings.state_db_path)
+            store.init()
+            seen: list[bytes] = []
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                seen.append(request.content)
+                return httpx.Response(200, json={"ok": True})
+
+            gate = Gatekeeper(
+                settings,
+                store,
+                telegram=TelegramClient(
+                    settings.telegram_bot_token,
+                    settings.telegram_chat_id,
+                    http=httpx.Client(transport=httpx.MockTransport(handler)),
+                ),
+            )
+            result = gate.handle_task(
+                {
+                    "id": 9,
+                    "title": "Needs a person",
+                    "identifier": "FEAT-0009",
+                    "project_id": 4,
+                    "buckets": [{"id": 11, "title": "04. Human Sign-Off"}],
+                }
+            )
+            self.assertEqual(result.action, "advanced")
+            self.assertEqual(result.telegram, "sent")
+            self.assertEqual(len(seen), 1)
+            self.assertIn(b"04. Human Sign-Off", seen[0])
+            state = read_state(repo)
+            self.assertTrue(state["recovery_flags"]["needs_human_gate"])
+            self.assertEqual(state["active_task"]["track"], "B")
+            self.assertEqual(state["active_task"]["stage"], "04. Human Sign-Off")
+            self.assertEqual(state["pre_effort_sha"], initial)
+            self.assertEqual(state["post_effort_sha"], git_stdout(repo, "rev-parse", "HEAD~1"))
+            self.assertNotEqual(state["post_effort_utc"], "")
+            subjects = git_subjects(repo)
+            self.assertEqual(subjects[0], "factory: record post_effort_sha")
+            self.assertIn("04. Human Sign-Off", subjects[1])
+            repeated = gate.handle_task(
+                {
+                    "id": 9,
+                    "title": "Needs a person",
+                    "identifier": "FEAT-0009",
+                    "project_id": 4,
+                    "buckets": [{"id": 11, "title": "04. Human Sign-Off"}],
+                }
+            )
+            self.assertEqual(repeated.action, "unchanged")
+            self.assertEqual(len(seen), 1)
+            gate.close()
+            store.close()
+
+    def test_record_strike_pauses_on_the_second_hit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            init_repo(repo)
+            settings = Settings(
+                state_db_path=str(Path(tmp) / "factory_state.db"),
+                repo_root=str(repo),
+                telegram_bot_token="",
+                telegram_chat_id="",
+            )
+            store = StateStore(settings.state_db_path)
+            store.init()
+            gate = Gatekeeper(settings, store)
+            self.assertEqual(gate.record_strike("unit failed"), 1)
+            self.assertFalse(read_state(repo)["recovery_flags"]["needs_human_gate"])
+            self.assertEqual(gate.record_strike("unit failed again"), 2)
+            state = read_state(repo)
+            self.assertTrue(state["recovery_flags"]["needs_human_gate"])
+            self.assertEqual(state["active_milestone"]["strike_count"], 2)
+            kinds = [row["alert_type"] for row in store.connect().execute("SELECT alert_type FROM gate_alerts ORDER BY id")]
+            self.assertEqual(kinds, ["strike_1", "strike_2"])
+            gate.close()
+            store.close()
+
+
+class VerifyOnlyTests(unittest.TestCase):
+    def test_verify_only_passes_and_does_not_print_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            init_repo(repo)
+            db = Path(tmp) / "factory_state.db"
+            store = StateStore(str(db))
+            store.init()
+            store.close()
+            secret = "123456:do-not-print"
+            with temporary_env(
+                STATE_DB_PATH=str(db),
+                REPO_ROOT=str(repo),
+                TELEGRAM_BOT_TOKEN=secret,
+                TELEGRAM_CHAT_ID="55",
+                VIKUNJA_WEBHOOK_SECRET="also-hidden",
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = main(["--verify-only"])
+            output = buf.getvalue()
+            self.assertEqual(code, 0)
+            self.assertIn("verify: ok", output)
+            self.assertIn("telegram=configured", output)
+            self.assertNotIn(secret, output)
+            self.assertNotIn("also-hidden", output)
+            self.assertEqual(git_subjects(repo), ["init"])
+
+    def test_verify_only_fails_when_the_db_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            init_repo(repo)
+            with temporary_env(
+                STATE_DB_PATH=str(Path(tmp) / "missing.db"),
+                REPO_ROOT=str(repo),
+                TELEGRAM_BOT_TOKEN="CHANGE_ME",
+                TELEGRAM_CHAT_ID="CHANGE_ME",
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = main(["--verify-only"])
+            self.assertEqual(code, 1)
+            self.assertIn("missing state db", buf.getvalue())
+            self.assertIn("telegram=skipped", buf.getvalue())
+
+    def test_cli_requires_verify_only(self) -> None:
+        with self.assertRaises(SystemExit) as raised:
+            main([])
+        self.assertEqual(raised.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,938 @@
+"""Track A / Track B gate checks for the always-on factory floor.
+
+Imported by ``factory_runner.py``. Also runs as a dry check after a restore:
+
+    /srv/factory/venv/bin/python3 /srv/factory/gatekeeper.py --verify-only
+
+Git (``PROJECT_STATE.yaml`` in ``REPO_ROOT``) is the only state that is
+committed. Vikunja is read with a bearer token when a bucket title or WIP
+count is missing from the webhook; this module never writes back to Vikunja
+(ADR-001, one-way mirror, ``hermes-bot`` loop exclusion).
+
+A git commit cannot store its own hash. ``commit_project_state`` commits the
+stage update, then commits ``post_effort_sha`` set to that first commit.
+``HEAD~1`` is the stage update. ``HEAD`` records its SHA.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import re
+import sqlite3
+import subprocess
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+import yaml
+
+logger = logging.getLogger("gatekeeper")
+
+# httpx logs the full request URL at INFO. Telegram puts the bot token in that URL.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+# Column titles follow ARCHITECTURE.md, numbered to match the live board
+# column "05. Sub-MVP Build Queue". Match is case-insensitive and ignores
+# the numeric prefix, so "5. Sub-MVP Build Queue" hits the same stage.
+TRACKS: dict[str, tuple[str, ...]] = {
+    "A": (
+        "01. Raw Concept",
+        "02. Market Scan",
+        "03. ICP",
+        "04. Unit Economics",
+        "05. Feasibility",
+        "06. GTM",
+        "07. Risk/Legal",
+        "08. Human Go/No-Go",
+        "09. Graduated/Archived",
+    ),
+    "B": (
+        "01. Intake",
+        "02. PRD",
+        "03. Contract Lock",
+        "04. Human Sign-Off",
+        "05. Sub-MVP Build Queue",
+        "06. Automated QA",
+        "07. Human Diff/Demo Gate",
+        "08. Merge & Deploy",
+        "09. Mandatory Staging Gate Approval & Release",
+    ),
+}
+
+HUMAN_GATES = {
+    "08. Human Go/No-Go",
+    "04. Human Sign-Off",
+    "07. Human Diff/Demo Gate",
+    "09. Mandatory Staging Gate Approval & Release",
+}
+
+# Board policy. A positive ``limit`` on the webhook bucket overrides this.
+WIP_LIMITS = {
+    "05. Sub-MVP Build Queue": 2,
+}
+
+_STAGE_PREFIX = re.compile(r"^\d+\.\s*")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS webhook_events (
+    event_id TEXT PRIMARY KEY,
+    event_name TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    task_id INTEGER,
+    doer TEXT,
+    status TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id INTEGER PRIMARY KEY,
+    title TEXT,
+    identifier TEXT,
+    project_id INTEGER,
+    track TEXT,
+    stage TEXT,
+    bucket_id INTEGER,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_track_stage ON tasks(track, stage);
+
+CREATE TABLE IF NOT EXISTS gate_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    task_id INTEGER,
+    track TEXT,
+    stage TEXT,
+    alert_type TEXT NOT NULL,
+    message TEXT NOT NULL,
+    telegram_sent INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+class GatekeeperError(RuntimeError):
+    """A state update could not be finished. The webhook should be retried."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    host: str = "127.0.0.1"
+    port: int = 8001
+    webhook_secret: str = ""
+    state_db_path: str = "/srv/factory/data/factory_state.db"
+    repo_root: str = "/srv/projects/repo"
+    vikunja_api_url: str = ""
+    vikunja_api_token: str = ""
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    hermes_bot_username: str = "hermes-bot"
+
+    @classmethod
+    def from_env(cls) -> Settings:
+        return cls(
+            host=_env_or_default("FACTORY_BIND_HOST", "127.0.0.1"),
+            port=_parse_port(_env_or_default("FACTORY_BIND_PORT", "8001")),
+            webhook_secret=os.environ.get("VIKUNJA_WEBHOOK_SECRET", ""),
+            state_db_path=_env_or_default("STATE_DB_PATH", "/srv/factory/data/factory_state.db"),
+            repo_root=_env_or_default("REPO_ROOT", "/srv/projects/repo"),
+            vikunja_api_url=os.environ.get("VIKUNJA_API_URL", ""),
+            vikunja_api_token=os.environ.get("VIKUNJA_API_TOKEN", ""),
+            telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+            telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
+            hermes_bot_username=_env_or_default("HERMES_BOT_USERNAME", "hermes-bot"),
+        )
+
+
+@dataclass(frozen=True)
+class BucketRef:
+    bucket_id: int | None
+    title: str | None
+    project_view_id: int | None
+    limit: int | None
+
+
+@dataclass(frozen=True)
+class GateResult:
+    action: str
+    committed: bool = False
+    track: str | None = None
+    stage: str | None = None
+    alerted: bool = False
+    telegram: str = "not_requested"
+
+
+@dataclass(frozen=True)
+class SendResult:
+    sent: bool
+    reason: str
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_placeholder(value: str | None) -> bool:
+    """True when a secret is unset or still a ``CHANGE_ME`` stand-in."""
+    if value is None:
+        return True
+    text = value.strip()
+    return text == "" or text.startswith("CHANGE_ME")
+
+
+def normalize_title(title: str) -> str:
+    return _STAGE_PREFIX.sub("", title.strip()).casefold()
+
+
+def identify_stage(title: str | None) -> tuple[str, str] | None:
+    if not title or not title.strip():
+        return None
+    wanted = normalize_title(title)
+    for track, stages in TRACKS.items():
+        for stage in stages:
+            if normalize_title(stage) == wanted:
+                return track, stage
+    return None
+
+
+def parse_buckets(task: dict) -> list[BucketRef]:
+    """Read ``data.task.buckets`` (ADR-001). ``bucket_id`` on the task is not used.
+
+    Vikunja leaves ``task.bucket_id`` at 0 for Kanban moves. The expanded
+    ``buckets`` array is the current column on each view.
+    """
+    raw = task.get("buckets") or []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    refs: list[BucketRef] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        nested = item.get("bucket") if isinstance(item.get("bucket"), dict) else {}
+        title = item.get("title") if isinstance(item.get("title"), str) else None
+        if title is None and isinstance(nested.get("title"), str):
+            title = nested.get("title")
+        refs.append(
+            BucketRef(
+                bucket_id=_positive_int(item.get("id"), item.get("bucket_id"), nested.get("id")),
+                title=title.strip() if isinstance(title, str) and title.strip() else None,
+                project_view_id=_positive_int(item.get("project_view_id"), nested.get("project_view_id")),
+                limit=_positive_int(item.get("limit"), nested.get("limit")),
+            )
+        )
+    return refs
+
+
+def choose_stage(buckets: list[BucketRef]) -> tuple[str, str, BucketRef] | None:
+    matches: list[tuple[str, str, BucketRef]] = []
+    for bucket in buckets:
+        identified = identify_stage(bucket.title)
+        if identified is not None:
+            matches.append((identified[0], identified[1], bucket))
+    if not matches:
+        return None
+    if len(matches) > 1:
+        logger.info("task is in %s known stages; using %s", len(matches), matches[0][1])
+    return matches[0]
+
+
+class StateStore:
+    """SQLite event, task, and ``gate_alerts`` store. One connection, caller-serialized."""
+
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+
+    def connect(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(self.path, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=3000")
+            self._conn = conn
+        return self._conn
+
+    def init(self) -> None:
+        with self.lock:
+            conn = self.connect()
+            conn.executescript(SCHEMA)
+            conn.commit()
+
+    def ping(self) -> None:
+        with self.lock:
+            self.connect().execute("SELECT 1").fetchone()
+
+    def integrity_ok(self) -> bool:
+        with self.lock:
+            row = self.connect().execute("PRAGMA integrity_check").fetchone()
+        return row is not None and row[0] == "ok"
+
+    def close(self) -> None:
+        with self.lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def begin_event(self, event_id: str, event_name: str, task_id: int | None, doer: str | None) -> str:
+        """Claim a delivery.
+
+        Returns ``new`` (inserted), ``retry`` (a previous process died while this
+        body was still ``processing``), or ``duplicate`` (already finished).
+        """
+        conn = self.connect()
+        existing = conn.execute(
+            "SELECT status FROM webhook_events WHERE event_id = ?",
+            (event_id,),
+        ).fetchone()
+        if existing is not None:
+            return "retry" if existing["status"] == "processing" else "duplicate"
+        before = conn.total_changes
+        conn.execute(
+            """
+            INSERT INTO webhook_events
+                (event_id, event_name, received_at, task_id, doer, status)
+            VALUES (?, ?, ?, ?, ?, 'processing')
+            """,
+            (event_id, event_name, utc_now(), task_id, doer),
+        )
+        conn.commit()
+        if conn.total_changes == before:
+            return "duplicate"
+        return "new"
+
+    def finish_event(self, event_id: str, status: str) -> None:
+        self.connect().execute(
+            "UPDATE webhook_events SET status = ? WHERE event_id = ?",
+            (status, event_id),
+        )
+        self.connect().commit()
+
+    def delete_event(self, event_id: str) -> None:
+        self.connect().execute("DELETE FROM webhook_events WHERE event_id = ?", (event_id,))
+        self.connect().commit()
+
+    def get_task(self, task_id: int) -> sqlite3.Row | None:
+        return self.connect().execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+
+    def count_tasks(self, track: str, stage: str, exclude_task_id: int | None) -> int:
+        row = self.connect().execute(
+            """
+            SELECT COUNT(*) AS n FROM tasks
+            WHERE track = ? AND stage = ? AND task_id != ?
+            """,
+            (track, stage, exclude_task_id if exclude_task_id is not None else -1),
+        ).fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def upsert_task(
+        self,
+        task_id: int,
+        *,
+        title: str | None,
+        identifier: str | None,
+        project_id: int | None,
+        track: str | None,
+        stage: str | None,
+        bucket_id: int | None,
+    ) -> None:
+        self.connect().execute(
+            """
+            INSERT INTO tasks (
+                task_id, title, identifier, project_id, track, stage, bucket_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                title = excluded.title,
+                identifier = excluded.identifier,
+                project_id = excluded.project_id,
+                track = excluded.track,
+                stage = excluded.stage,
+                bucket_id = excluded.bucket_id,
+                updated_at = excluded.updated_at
+            """,
+            (task_id, title, identifier, project_id, track, stage, bucket_id, utc_now()),
+        )
+        self.connect().commit()
+
+    def insert_alert(
+        self,
+        *,
+        task_id: int | None,
+        track: str | None,
+        stage: str | None,
+        alert_type: str,
+        message: str,
+        telegram_sent: bool,
+    ) -> int:
+        cur = self.connect().execute(
+            """
+            INSERT INTO gate_alerts (
+                created_at, task_id, track, stage, alert_type, message, telegram_sent
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (utc_now(), task_id, track, stage, alert_type, message, 1 if telegram_sent else 0),
+        )
+        self.connect().commit()
+        return int(cur.lastrowid)
+
+
+class TelegramClient:
+    def __init__(self, token: str, chat_id: str, http: httpx.Client | None = None):
+        self.token = token.strip() if token else ""
+        self.chat_id = chat_id.strip() if chat_id else ""
+        self._http = http
+        self._owns_http = False
+
+    @property
+    def configured(self) -> bool:
+        return not is_placeholder(self.token) and not is_placeholder(self.chat_id)
+
+    def send(self, text: str) -> SendResult:
+        if not self.configured:
+            logger.info("telegram skipped (empty or CHANGE_ME)")
+            return SendResult(False, "skipped")
+        if self._http is None:
+            self._http = httpx.Client(timeout=10.0)
+            self._owns_http = True
+        try:
+            response = self._http.post(
+                f"https://api.telegram.org/bot{self.token}/sendMessage",
+                json={"chat_id": self.chat_id, "text": text},
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("telegram request failed: %s", type(exc).__name__)
+            return SendResult(False, "error")
+        if response.status_code != 200:
+            logger.warning("telegram request failed: HTTP %s", response.status_code)
+            return SendResult(False, "error")
+        logger.info("telegram sent")
+        return SendResult(True, "sent")
+
+    def close(self) -> None:
+        if self._owns_http and self._http is not None:
+            self._http.close()
+            self._http = None
+
+
+class VikunjaClient:
+    """Read-only Vikunja v2 API. Authorization: Bearer ``VIKUNJA_API_TOKEN``."""
+
+    def __init__(self, base_url: str, token: str, http: httpx.Client | None = None):
+        self.base_url = (base_url or "").strip().rstrip("/")
+        self.token = (token or "").strip()
+        self.enabled = not is_placeholder(self.base_url) and not is_placeholder(self.token)
+        self._http = http
+        self._owns_http = False
+
+    def close(self) -> None:
+        if self._owns_http and self._http is not None:
+            self._http.close()
+            self._http = None
+
+    def get_task(self, task_id: int) -> dict | None:
+        payload = self._get(f"/tasks/{task_id}", params={"expand": "buckets"})
+        return payload if isinstance(payload, dict) else None
+
+    def bucket_task_count(self, project_id: int, view_id: int, bucket_id: int) -> int | None:
+        payload = self._get(f"/projects/{project_id}/views/{view_id}/buckets")
+        rows: list = []
+        if isinstance(payload, list):
+            rows = payload
+        elif isinstance(payload, dict):
+            nested = payload.get("buckets") or payload.get("data") or []
+            if isinstance(nested, list):
+                rows = nested
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if _positive_int(row.get("id")) != bucket_id:
+                continue
+            count = row.get("count")
+            if isinstance(count, int):
+                return count
+            tasks = row.get("tasks")
+            if isinstance(tasks, list):
+                return len(tasks)
+        return None
+
+    def _get(self, path: str, params: dict | None = None) -> object | None:
+        if not self.enabled:
+            return None
+        if self._http is None:
+            self._http = httpx.Client(timeout=5.0)
+            self._owns_http = True
+        try:
+            response = self._http.get(
+                f"{self.base_url}{path}",
+                params=params,
+                headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json"},
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("vikunja %s failed: %s", path, type(exc).__name__)
+            return None
+        if response.status_code != 200:
+            logger.warning("vikunja %s HTTP %s", path, response.status_code)
+            return None
+        try:
+            return response.json()
+        except ValueError:
+            logger.warning("vikunja %s returned non-JSON", path)
+            return None
+
+
+class Gatekeeper:
+    def __init__(
+        self,
+        settings: Settings,
+        store: StateStore,
+        vikunja: VikunjaClient | None = None,
+        telegram: TelegramClient | None = None,
+    ):
+        self.settings = settings
+        self.store = store
+        self.vikunja = vikunja or VikunjaClient(settings.vikunja_api_url, settings.vikunja_api_token)
+        self.telegram = telegram or TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id)
+        self._pending_state: dict | None = None
+
+    def close(self) -> None:
+        self.vikunja.close()
+        self.telegram.close()
+
+    def handle_task(self, task: dict) -> GateResult:
+        task_id = _positive_int(task.get("id"))
+        if task_id is None:
+            return GateResult(action="unresolved")
+        title = task.get("title") if isinstance(task.get("title"), str) else None
+        identifier = task.get("identifier") if isinstance(task.get("identifier"), str) else None
+        label = (identifier or "").strip() or f"task-{task_id}"
+        project_id = _positive_int(task.get("project_id"))
+        buckets = parse_buckets(task)
+        chosen = choose_stage(buckets)
+        if chosen is None and self.vikunja.enabled:
+            remote = self.vikunja.get_task(task_id)
+            if remote:
+                buckets = parse_buckets(remote)
+                chosen = choose_stage(buckets)
+                if project_id is None:
+                    project_id = _positive_int(remote.get("project_id"))
+                if title is None and isinstance(remote.get("title"), str):
+                    title = remote["title"]
+                if not (identifier or "").strip() and isinstance(remote.get("identifier"), str):
+                    identifier = remote["identifier"]
+                    label = identifier.strip() or label
+        if chosen is None:
+            self.store.upsert_task(
+                task_id,
+                title=_clip(title),
+                identifier=identifier,
+                project_id=project_id,
+                track=None,
+                stage=None,
+                bucket_id=buckets[0].bucket_id if buckets else None,
+            )
+            return GateResult(action="unresolved")
+
+        track, stage, bucket = chosen
+        previous = self.store.get_task(task_id)
+        previous_stage = previous["stage"] if previous is not None else None
+        limit = bucket.limit if bucket.limit is not None else WIP_LIMITS.get(stage)
+        blocked = self._over_wip_limit(
+            track=track,
+            stage=stage,
+            task_id=task_id,
+            project_id=project_id,
+            bucket=bucket,
+            previous_stage=previous_stage,
+            limit=limit,
+        )
+        if blocked:
+            needs_human = True
+            last_gate = {"type": "wip_limit", "track": track, "stage": stage, "task": label}
+            active_task = None
+            commit_message = f"factory: WIP block {label} at {stage}"
+            alert_type = "wip_limit"
+            alert_message = f"WIP limit {limit} reached for {stage}. {label} was not recorded as entered."
+            action = "wip_blocked"
+        else:
+            needs_human = stage in HUMAN_GATES
+            active_task = {
+                "vikunja_id": task_id,
+                "identifier": label,
+                "title": _clip(title) or "",
+                "track": track,
+                "stage": stage,
+                "bucket_id": bucket.bucket_id,
+            }
+            commit_message = f"factory: track {track} {label} -> {stage}"
+            if needs_human:
+                last_gate = {"type": "human_gate", "track": track, "stage": stage, "task": label}
+                alert_type = "human_gate"
+                alert_message = f"Human gate: Track {track} {stage}. Task {label}."
+            else:
+                last_gate = None
+                alert_type = None
+                alert_message = None
+            action = "advanced"
+
+        remembered = self._task_memory(
+            blocked=blocked,
+            previous=previous,
+            title=title,
+            identifier=identifier,
+            project_id=project_id,
+            track=track,
+            stage=stage,
+            bucket_id=bucket.bucket_id,
+            previous_stage=previous_stage,
+        )
+        changed = self._prepare_state(needs_human, last_gate, active_task)
+        if not changed:
+            self.store.upsert_task(task_id, **remembered)
+            return GateResult(
+                action="unchanged" if not blocked else action,
+                committed=False,
+                track=track,
+                stage=stage,
+                alerted=False,
+                telegram="not_requested",
+            )
+
+        telegram = SendResult(False, "not_requested")
+        if alert_message is not None:
+            telegram = self._notify(f"Factory gate on {os.uname().nodename}\n{alert_message}")
+            self.store.insert_alert(
+                task_id=task_id,
+                track=track,
+                stage=stage,
+                alert_type=alert_type or "gate",
+                message=alert_message,
+                telegram_sent=telegram.sent,
+            )
+        if self._pending_state is None:
+            raise GatekeeperError("state change was not prepared")
+        self.commit_project_state(self._pending_state, commit_message)
+        self.store.upsert_task(task_id, **remembered)
+        return GateResult(
+            action=action,
+            committed=True,
+            track=track,
+            stage=stage,
+            alerted=alert_message is not None,
+            telegram=telegram.reason,
+        )
+
+    def record_strike(self, reason: str, task_id: int | None = None) -> int:
+        """Record a two-strike hit in ``PROJECT_STATE.yaml`` and ``gate_alerts``.
+
+        Strike 1 is a localized retry. Strike 2 pauses the pipeline
+        (``needs_human_gate``) and sends Telegram. The coding lane still owns
+        the branch revert; this method does not run ``git revert``.
+        """
+        path = self._state_path()
+        data = _load_state(path)
+        milestone = data.get("active_milestone")
+        if not isinstance(milestone, dict):
+            milestone = {}
+            data["active_milestone"] = milestone
+        count = int(milestone.get("strike_count") or 0) + 1
+        milestone["strike_count"] = count
+        pause = count >= 2
+        flags = _flags(data)
+        if pause:
+            flags["needs_human_gate"] = True
+        message = f"Strike {count}: {reason}"
+        telegram = self._notify(f"Factory gate on {os.uname().nodename}\n{message}")
+        self.store.insert_alert(
+            task_id=task_id,
+            track=None,
+            stage=None,
+            alert_type="strike_2" if pause else "strike_1",
+            message=message,
+            telegram_sent=telegram.sent,
+        )
+        data["last_gate"] = {"type": "strike_2" if pause else "strike_1", "task": task_id, "detail": _clip(reason, 200)}
+        self.commit_project_state(data, f"factory: strike {count}")
+        return count
+
+    def commit_project_state(self, data: dict, message: str) -> None:
+        path = self._state_path()
+        repo = Path(self.settings.repo_root)
+        if not (repo / ".git").exists():
+            raise GatekeeperError(f"{repo} is not a git checkout")
+        head = self._git("rev-parse", "HEAD")
+        if head.returncode != 0:
+            raise GatekeeperError(head.stderr.strip() or "git rev-parse failed")
+        now = utc_now()
+        data["pre_effort_utc"] = now
+        data["pre_effort_sha"] = head.stdout.strip()
+        data["post_effort_utc"] = now
+        data["post_effort_sha"] = ""
+        _dump_state(path, data)
+        self._commit(_commit_subject(message))
+        stamped = self._git("rev-parse", "HEAD")
+        if stamped.returncode != 0:
+            raise GatekeeperError(stamped.stderr.strip() or "git rev-parse failed")
+        data["post_effort_sha"] = stamped.stdout.strip()
+        _dump_state(path, data)
+        self._commit("factory: record post_effort_sha")
+
+    def _over_wip_limit(
+        self,
+        *,
+        track: str,
+        stage: str,
+        task_id: int,
+        project_id: int | None,
+        bucket: BucketRef,
+        previous_stage: str | None,
+        limit: int | None,
+    ) -> bool:
+        if limit is None or previous_stage == stage:
+            return False
+        if (
+            self.vikunja.enabled
+            and project_id is not None
+            and bucket.project_view_id is not None
+            and bucket.bucket_id is not None
+        ):
+            counted = self.vikunja.bucket_task_count(project_id, bucket.project_view_id, bucket.bucket_id)
+            if counted is not None:
+                # The move has already happened on the board, so the task is included.
+                return counted > limit
+        return self.store.count_tasks(track, stage, exclude_task_id=task_id) >= limit
+
+    def _prepare_state(self, needs_human: bool, last_gate: dict | None, active_task: dict | None) -> bool:
+        data = _load_state(self._state_path())
+        before = _audit_view(data)
+        flags = _flags(data)
+        flags["needs_human_gate"] = needs_human
+        if last_gate is None:
+            data.pop("last_gate", None)
+        else:
+            data["last_gate"] = last_gate
+        if active_task is not None:
+            data["active_task"] = active_task
+        if _audit_view(data) == before:
+            self._pending_state = None
+            return False
+        self._pending_state = data
+        return True
+
+    def _task_memory(
+        self,
+        *,
+        blocked: bool,
+        previous: sqlite3.Row | None,
+        title: str | None,
+        identifier: str | None,
+        project_id: int | None,
+        track: str,
+        stage: str,
+        bucket_id: int | None,
+        previous_stage: str | None,
+    ) -> dict:
+        if blocked:
+            return {
+                "title": _clip(title),
+                "identifier": identifier,
+                "project_id": project_id,
+                "track": previous["track"] if previous is not None else None,
+                "stage": previous_stage,
+                "bucket_id": previous["bucket_id"] if previous is not None else None,
+            }
+        return {
+            "title": _clip(title),
+            "identifier": identifier,
+            "project_id": project_id,
+            "track": track,
+            "stage": stage,
+            "bucket_id": bucket_id,
+        }
+
+    def _notify(self, text: str) -> SendResult:
+        return self.telegram.send(text)
+
+    def _state_path(self) -> Path:
+        return Path(self.settings.repo_root) / "PROJECT_STATE.yaml"
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.settings.repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _commit(self, message: str) -> None:
+        added = self._git("add", "--", "PROJECT_STATE.yaml")
+        if added.returncode != 0:
+            raise GatekeeperError(added.stderr.strip() or "git add failed")
+        staged = self._git("diff", "--cached", "--quiet")
+        if staged.returncode == 0:
+            return
+        if staged.returncode != 1:
+            raise GatekeeperError(staged.stderr.strip() or "git diff failed")
+        committed = self._git(
+            "-c",
+            "user.name=factory-gatekeeper",
+            "-c",
+            "user.email=factory-gatekeeper@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            message,
+        )
+        if committed.returncode != 0:
+            detail = committed.stderr.strip() or committed.stdout.strip() or "git commit failed"
+            raise GatekeeperError(detail)
+
+
+def verify_only(settings: Settings) -> int:
+    """Dry run for the quarterly restore drill. Does not commit or send Telegram."""
+    problems: list[str] = []
+    db_path = Path(settings.state_db_path)
+    state_path = Path(settings.repo_root) / "PROJECT_STATE.yaml"
+    if not db_path.is_file():
+        problems.append(f"missing state db: {db_path}")
+    else:
+        store = StateStore(str(db_path))
+        try:
+            if not store.integrity_ok():
+                problems.append("sqlite integrity_check failed")
+        finally:
+            store.close()
+    if not state_path.is_file():
+        problems.append(f"missing PROJECT_STATE.yaml: {state_path}")
+    else:
+        try:
+            loaded = yaml.safe_load(state_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError:
+            problems.append("PROJECT_STATE.yaml did not parse")
+        else:
+            if not isinstance(loaded, dict):
+                problems.append("PROJECT_STATE.yaml must be a mapping")
+    telegram = "configured" if _telegram_configured(settings) else "skipped"
+    if problems:
+        print("verify: failed")
+        for problem in problems:
+            print(f"- {problem}")
+        print(f"telegram={telegram}")
+        return 1
+    print(f"verify: ok db={db_path} yaml={state_path} telegram={telegram}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="gatekeeper")
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="check the state db and PROJECT_STATE.yaml; do not commit or alert",
+    )
+    args = parser.parse_args(argv)
+    if not args.verify_only:
+        parser.error("pass --verify-only (factory_runner imports the gate for live events)")
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:
+        print(f"gatekeeper: {exc}")
+        return 2
+    return verify_only(settings)
+
+
+def _telegram_configured(settings: Settings) -> bool:
+    return not is_placeholder(settings.telegram_bot_token) and not is_placeholder(settings.telegram_chat_id)
+
+
+def _env_or_default(name: str, default: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if is_placeholder(value):
+        return default
+    return value
+
+
+def _parse_port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise ValueError(f"FACTORY_BIND_PORT must be an integer, got {value!r}") from exc
+    if port < 1 or port > 65535:
+        raise ValueError(f"FACTORY_BIND_PORT out of range: {port}")
+    return port
+
+
+def _positive_int(*values: object) -> int | None:
+    for value in values:
+        if isinstance(value, bool) or value is None:
+            continue
+        try:
+            number = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            return number
+    return None
+
+
+def _clip(value: str | None, limit: int = 120) -> str | None:
+    if value is None:
+        return None
+    text = " ".join(value.split())
+    return text[:limit]
+
+
+def _commit_subject(message: str) -> str:
+    text = " ".join(message.split())
+    if not text.startswith("factory:"):
+        text = f"factory: {text}"
+    return text[:120]
+
+
+def _flags(data: dict) -> dict:
+    flags = data.get("recovery_flags")
+    if not isinstance(flags, dict):
+        flags = {}
+        data["recovery_flags"] = flags
+    return flags
+
+
+def _audit_view(data: dict) -> object:
+    flags = data.get("recovery_flags") if isinstance(data.get("recovery_flags"), dict) else {}
+    milestone = data.get("active_milestone") if isinstance(data.get("active_milestone"), dict) else {}
+    return (
+        data.get("active_task"),
+        flags.get("needs_human_gate"),
+        data.get("last_gate"),
+        milestone.get("strike_count"),
+    )
+
+
+def _load_state(path: Path) -> dict:
+    if not path.is_file():
+        raise GatekeeperError(f"PROJECT_STATE.yaml not found at {path}")
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise GatekeeperError("PROJECT_STATE.yaml did not parse") from exc
+    if not isinstance(loaded, dict):
+        raise GatekeeperError("PROJECT_STATE.yaml must be a mapping")
+    return loaded
+
+
+def _dump_state(path: Path, data: dict) -> None:
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True, default_flow_style=False),
+        encoding="utf-8",
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
