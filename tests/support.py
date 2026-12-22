@@ -142,6 +142,15 @@ def signed_headers(secret: str, body: bytes) -> dict[str, str]:
     return {"X-Vikunja-Signature": sign_body(secret, body), "Content-Type": "application/json"}
 
 
+def close_app(app, timeout: float = 10.0) -> None:
+    worker = getattr(app.state, "stage_worker", None)
+    if worker is not None:
+        worker.wait_idle(timeout=timeout)
+        worker.close()
+    app.state.store.close()
+    app.state.gatekeeper.close()
+
+
 @contextmanager
 def temporary_env(**values: str | None):
     previous = {key: os.environ.get(key) for key in values}

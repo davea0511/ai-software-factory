@@ -273,6 +273,7 @@ class VerifyOnlyTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("verify: ok", output)
             self.assertIn("telegram=configured", output)
+            self.assertIn("gemini=skipped", output)
             self.assertNotIn(secret, output)
             self.assertNotIn("also-hidden", output)
             self.assertEqual(git_subjects(repo), ["init"])
@@ -293,6 +294,7 @@ class VerifyOnlyTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("missing state db", buf.getvalue())
             self.assertIn("telegram=skipped", buf.getvalue())
+            self.assertIn("gemini=skipped", buf.getvalue())
 
     def test_cli_requires_verify_only(self) -> None:
         with self.assertRaises(SystemExit) as raised:

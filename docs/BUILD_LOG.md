@@ -61,3 +61,9 @@ Direct Vikunja → runner webhook delivery is on. Vikunja compose sets `VIKUNJA_
 Pull request https://github.com/davea0511/ai-software-factory/pull/2 aligns all 18 Vikunja column titles in `gatekeeper.py` with the live boards and fixes `bucket_task_count` so the WIP backup count reads `GET /projects/{id}/views/{view}/tasks`. Vikunja v2.8.0 `GET .../buckets` always returns `count: 0`. An empty bucket may omit `tasks`; that counts as zero.
 
 `python3 -m unittest discover -s tests -v`: 23 tests passed.
+
+## 2026-12-22 (MT) — Gemini stage execution
+
+Opened a pull request for David's review (not merged) so moving a card into an automated Track A or Track B column runs Gemini instead of only logging the move. Human gates still pause for a person. The webhook still returns HTTP 202 before the model call finishes. Stage output is saved in SQLite and markdown artifacts, and Telegram gets a short summary or an error if `GEMINI_API_KEY` is missing or the API call fails. `.env.example` documents `GEMINI_API_KEY` and `GEMINI_MODEL`.
+
+`python3 -m unittest discover -s tests -v`: 36 tests passed.
