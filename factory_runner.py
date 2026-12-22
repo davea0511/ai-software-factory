@@ -15,6 +15,9 @@ Vikunja v2 signs the raw JSON body with HMAC-SHA256 and sends the hex digest
 in ``X-Vikunja-Signature``. Missing or unusable secret -> HTTP 401. Present
 but wrong signature -> HTTP 403. A verified delivery -> HTTP 202, including
 duplicates and ``hermes-bot`` events that are stored and then dropped.
+
+When a card enters an automated Track A or Track B stage, Gemini runs in a
+background worker after the 202. Human gates are not executed by the model.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from gatekeeper import Gatekeeper, GatekeeperError, Settings, StateStore, is_placeholder
+from stage_executor import GeminiClient, StageJob, StageWorker, is_automated_stage, job_from_task
 
 logger = logging.getLogger("factory_runner")
 
@@ -63,7 +67,12 @@ def classify_signature(secret: str, body: bytes, header: str | None) -> str:
     return "ok"
 
 
-def create_app(settings: Settings, gatekeeper: Gatekeeper | None = None) -> FastAPI:
+def create_app(
+    settings: Settings,
+    gatekeeper: Gatekeeper | None = None,
+    gemini: GeminiClient | None = None,
+    stage_worker: StageWorker | None = None,
+) -> FastAPI:
     if gatekeeper is None:
         store = StateStore(settings.state_db_path)
         gate = Gatekeeper(settings, store)
@@ -71,10 +80,14 @@ def create_app(settings: Settings, gatekeeper: Gatekeeper | None = None) -> Fast
         store = gatekeeper.store
         gate = gatekeeper
     store.init()
+    gemini_client = gemini or GeminiClient(settings.gemini_api_key, settings.gemini_model)
+    worker = stage_worker or StageWorker(settings, store, gemini_client, gate.telegram)
     app = FastAPI(title="factory_runner", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     app.state.store = store
     app.state.gatekeeper = gate
+    app.state.gemini = gemini_client
+    app.state.stage_worker = worker
 
     @app.get("/healthz")
     def healthz() -> JSONResponse:
@@ -89,27 +102,34 @@ def create_app(settings: Settings, gatekeeper: Gatekeeper | None = None) -> Fast
     async def vikunja_webhook(request: Request) -> JSONResponse:
         body = await request.body()
         header = request.headers.get("x-vikunja-signature")
-        return await asyncio.to_thread(_process_webhook, app, body, header)
+        response, job = await asyncio.to_thread(_process_webhook, app, body, header)
+        if job is not None:
+            try:
+                worker: StageWorker = app.state.stage_worker
+                worker.submit(job)
+            except Exception:
+                logger.exception("could not queue Gemini stage work")
+        return response
 
     return app
 
 
-def _process_webhook(app: FastAPI, body: bytes, header: str | None) -> JSONResponse:
+def _process_webhook(app: FastAPI, body: bytes, header: str | None) -> tuple[JSONResponse, StageJob | None]:
     settings: Settings = app.state.settings
     verdict = classify_signature(settings.webhook_secret, body, header)
     if verdict in {"unconfigured", "missing"}:
         logger.info("webhook rejected: %s", verdict)
-        return JSONResponse({"status": "unauthorized"}, status_code=401)
+        return JSONResponse({"status": "unauthorized"}, status_code=401), None
     if verdict == "invalid":
         logger.info("webhook rejected: invalid signature")
-        return JSONResponse({"status": "forbidden"}, status_code=403)
+        return JSONResponse({"status": "forbidden"}, status_code=403), None
 
     try:
         payload = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return JSONResponse({"status": "bad_request"}, status_code=400)
+        return JSONResponse({"status": "bad_request"}, status_code=400), None
     if not isinstance(payload, dict):
-        return JSONResponse({"status": "bad_request"}, status_code=400)
+        return JSONResponse({"status": "bad_request"}, status_code=400), None
 
     event_name = payload.get("event_name") if isinstance(payload.get("event_name"), str) else ""
     task = _task_from_payload(payload)
@@ -124,24 +144,24 @@ def _process_webhook(app: FastAPI, body: bytes, header: str | None) -> JSONRespo
     with store.lock:
         claim = store.begin_event(event_id, event_name or "unknown", task_id, doer)
         if claim == "duplicate":
-            return JSONResponse({"status": "duplicate", "event_id": event_id}, status_code=202)
+            return JSONResponse({"status": "duplicate", "event_id": event_id}, status_code=202), None
         try:
             result = _dispatch(settings, gate, event_name, task, doer)
         except GatekeeperError:
             store.delete_event(event_id)
             logger.exception("webhook handling failed for event %s", event_name)
-            return JSONResponse({"status": "error"}, status_code=500)
+            return JSONResponse({"status": "error"}, status_code=500), None
         except Exception:
             store.delete_event(event_id)
             logger.exception("webhook handling failed for event %s", event_name)
-            return JSONResponse({"status": "error"}, status_code=500)
+            return JSONResponse({"status": "error"}, status_code=500), None
         store.finish_event(event_id, result["status"])
 
     body_out: dict[str, Any] = {"status": result["status"], "event_id": event_id}
     for key in ("action", "track", "stage"):
         if result.get(key):
             body_out[key] = result[key]
-    return JSONResponse(body_out, status_code=202)
+    return JSONResponse(body_out, status_code=202), _queued_stage_job(result, task)
 
 
 def _dispatch(
@@ -171,6 +191,20 @@ def _dispatch(
         "track": outcome.track,
         "stage": outcome.stage,
     }
+
+
+def _queued_stage_job(result: dict[str, Any], task: dict | None) -> StageJob | None:
+    if result.get("status") != "accepted" or result.get("action") != "advanced":
+        return None
+    if not isinstance(task, dict):
+        return None
+    track = result.get("track")
+    stage = result.get("stage")
+    if not isinstance(track, str) or not isinstance(stage, str):
+        return None
+    if not is_automated_stage(stage):
+        return None
+    return job_from_task(task, track, stage)
 
 
 def _task_from_payload(payload: dict) -> dict | None:

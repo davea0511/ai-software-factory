@@ -14,7 +14,7 @@ Deferred work, including backup encryption and the Telegram placeholder guards i
 ## 1. What is installed
 - Vikunja v2.8.0 + Postgres 16 in `/srv/factory/vikunja/docker-compose.yml`, `127.0.0.1:3456`, 200 MB memory caps, public registration off. Tokens are issued at `/api/v1/tokens`. Account material is in `/srv/factory/secrets/` (`0600`).
 - Python 3.11.13 and `/srv/factory/venv`. System Python 3.6.8 is unchanged.
-- `hermes` is a nologin system user. `/srv/factory/data` is `hermes:hermes` (SQLite lives here). `/srv/factory/.env` is `0600` and root-owned. It holds the live Vikunja API token, webhook secret, and Telegram settings. Those values stay on the VPS.
+- `hermes` is a nologin system user. `/srv/factory/data` is `hermes:hermes` (SQLite and Gemini artifacts live here). `/srv/factory/.env` is `0600` and root-owned. It holds the live Vikunja API token, webhook secret, Telegram settings, and Gemini settings. Those values stay on the VPS. Copy `.env.example` when building a new host.
 - `factory-runner.service` is **enabled and active**. `factory_runner.py` and `gatekeeper.py` are installed in `/srv/factory/`. `notify-telegram@.service` and the `OnFailure=` drop-in are installed.
 - Unit contract: `ExecStart=/srv/factory/venv/bin/python3 /srv/factory/factory_runner.py`, `WorkingDirectory=/srv/factory`, `EnvironmentFile=/srv/factory/.env`. The process must run as `hermes` so it can create `/srv/factory/data/factory_state.db`.
 - `/srv/factory/bin/` holds `healthcheck.sh`, `backup_factory.sh`, and `promote_vps.sh` (`755`). `/srv/factory/backups/local` is `700`.
@@ -22,7 +22,7 @@ Deferred work, including backup encryption and the Telegram placeholder guards i
 Redeploy from this repo after a code change (leave the unit stopped if a secret still starts with `CHANGE_ME`):
 
 ```bash
-install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py /srv/factory/
+install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py stage_executor.py /srv/factory/
 systemctl enable --now factory-runner.service
 ```
 
@@ -41,6 +41,9 @@ systemctl enable --now factory-runner.service
 | `REPO_ROOT` | Default `/srv/projects/repo`. |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Skipped by `gatekeeper.py` when empty or `CHANGE_ME...`. |
 | `HERMES_BOT_USERNAME` | Default `hermes-bot`. Those events return 202 and are not applied. |
+| `GEMINI_API_KEY` | Google Gemini API key for automated stage work. Empty or `CHANGE_ME...` skips the model call, records a failed `stage_runs` row, and sends a Telegram error when Telegram is configured. |
+| `GEMINI_MODEL` | Optional. Default `gemini-4-hydrogen`. |
+| `ARTIFACTS_DIR` | Optional. Default is an `artifacts` folder beside `STATE_DB_PATH`. |
 | `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Code default `127.0.0.1` and `8001`. On `thetick`, `.env` sets `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. The csf rule is `tcp|in|d=8001|s=172.18.0.0/16` (Docker bridge only). |
 
 Webhook results: missing signature or unusable secret -> **401**; signature present but wrong -> **403**; verified event -> **202** (duplicates and `hermes-bot` included). `GET /healthz` returns `{"status":"ok","service":"factory_runner"}`.
@@ -50,6 +53,8 @@ Vikunja compose sets `VIKUNJA_OUTGOINGREQUESTS_ALLOWNONROUTABLEIPS: "true"` so t
 Kanban position comes from `data.task.buckets`, not `task.bucket_id` (that field stays 0 on a column move). A positive bucket `limit` overrides the built-in WIP cap of 2 on `05. Sub-MVP Build Queue`. With a token, the backup count is `GET /projects/{id}/views/{view}/tasks` (`GET .../buckets` reports `count: 0` on Vikunja v2.8.0). An empty bucket may omit `tasks`; that counts as zero. With no API token, the cap uses SQLite tasks the runner has already seen, which under-counts until the board has been observed or the token is set.
 
 Stage commits write `pre_effort_sha` as the parent HEAD, then a follow-up commit stores that first commit in `post_effort_sha`. A commit cannot contain its own hash. `HEAD~1` is the stage change.
+
+Automated stages run Gemini after the webhook returns 202, so Vikunja is not held open for the model call. Human gates stay paused for a person. The runner does not advance a card into or past `08. Human Go/No-Go Review Gate`, `04. Human Gate: Contract Sign-Off`, `07. Human Gate: Diff & Demo Review`, or `09. Mandatory Staging Gate Approval & Release`. After a successful automated stage, Telegram names the next column; a person still moves the card.
 
 Dry-run after a restore (no commit, no Telegram):
 
@@ -73,7 +78,7 @@ python3 -m unittest discover -s tests -v
 ## 4. Backups
 The 3 AM line in `/etc/cron.d/factory` is **commented out**. `backup_factory.sh` is installed but must not be scheduled until `age`, `rclone`, `BACKUP_AGE_PUBLIC_KEY`, the `remote-r2` remote, and a real `factory_state.db` owned by `hermes` are in place. The script today archives a SQLite `.backup`, a Vikunja `pg_dump`, and `/srv/factory/.env`. It does not yet archive `/srv/factory/secrets/`. Both gaps are on the deferred checklist.
 
-Rotation every 90 days, after the runner is live: `VIKUNJA_API_TOKEN`, `VIKUNJA_WEBHOOK_SECRET`, `DEEPINFRA_API_KEY`, `ZAI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `MINIMAX_API_KEY` in `/srv/factory/.env`, then `systemctl restart factory-runner.service`.
+Rotation every 90 days, after the runner is live: `VIKUNJA_API_TOKEN`, `VIKUNJA_WEBHOOK_SECRET`, `GEMINI_API_KEY`, `DEEPINFRA_API_KEY`, `ZAI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `MINIMAX_API_KEY` in `/srv/factory/.env`, then `systemctl restart factory-runner.service`.
 
 Quarterly restore drill: decrypt with the offline `age` key, `PRAGMA integrity_check`, restore Postgres into a scratch container, then `gatekeeper.py --verify-only`.
 

@@ -20,8 +20,8 @@ Canonical, contract-first autonomous engineering system bounded to ~$240–$250/
 ## 2. Four-Layer Separation of Concerns
 1. **Single Source of Truth (Git):** `PROJECT_STATE.yaml` (<=500 tokens) committed before/after every lifecycle step, plus frozen TypeScript/Zod contracts (`src/contracts/{primitives,entities,local-repo,sync-api}.ts`).
 2. **One-Way Visual Mirror (Vikunja ~150–250 MB RAM):** Human-facing Kanban board and manual trigger surface. Git updates Vikunja one-way; manual card moves emit webhooks only. Two-way sync scripts are banned.
-3. **Deterministic State Machine (`factory_runner.py` & `gatekeeper.py` ~35 MB RAM):** Replaces nested AI daemons. Enforces HMAC webhooks, `hermes-bot` loop exclusion, `bucket_id` array lookup, Two-Strike circuit breakers, SQLite `gate_alerts`, and Telegram mobile sign-off gates.
-4. **Stateless, Non-Nested AI Shells:** Isolated CLI invocations (`agy -p`, `hermes chat -q`) that exit immediately upon output emission.
+3. **Deterministic State Machine (`factory_runner.py` & `gatekeeper.py` ~35 MB RAM):** Replaces nested AI daemons. Enforces HMAC webhooks, `hermes-bot` loop exclusion, `bucket_id` array lookup, Two-Strike circuit breakers, SQLite `gate_alerts`, and Telegram mobile sign-off gates. Automated Track A / Track B stages call Gemini over HTTP in a background worker (`GEMINI_API_KEY`, optional `GEMINI_MODEL`). Human gates stay paused for a person.
+4. **Stateless, Non-Nested AI Shells:** Isolated Gemini HTTP calls and CLI invocations (`agy -p`, `hermes chat -q`) that exit immediately upon output emission.
 
 ## 3. VPS Memory Budget (6 GB AlmaLinux VPS)
 | Component | Nominal RAM | Peak Ceiling |

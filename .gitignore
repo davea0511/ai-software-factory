@@ -6,3 +6,4 @@ venv/
 *.db-wal
 *.db-shm
 .pytest_cache/
+artifacts/

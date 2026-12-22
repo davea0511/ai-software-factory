@@ -111,6 +111,25 @@ CREATE TABLE IF NOT EXISTS gate_alerts (
     message TEXT NOT NULL,
     telegram_sent INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS stage_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    task_id INTEGER,
+    identifier TEXT,
+    track TEXT,
+    stage TEXT,
+    model TEXT,
+    status TEXT NOT NULL,
+    artifact_path TEXT,
+    summary TEXT,
+    output TEXT,
+    error TEXT,
+    telegram_sent INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_stage_runs_task_stage ON stage_runs(task_id, stage, id);
 """
 
 
@@ -130,6 +149,9 @@ class Settings:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     hermes_bot_username: str = "hermes-bot"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-4-hydrogen"
+    artifacts_dir: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -144,6 +166,9 @@ class Settings:
             telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
             hermes_bot_username=_env_or_default("HERMES_BOT_USERNAME", "hermes-bot"),
+            gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
+            gemini_model=_env_or_default("GEMINI_MODEL", "gemini-4-hydrogen"),
+            artifacts_dir=os.environ.get("ARTIFACTS_DIR", "").strip(),
         )
 
 
@@ -380,6 +405,96 @@ class StateStore:
         )
         self.connect().commit()
         return int(cur.lastrowid)
+
+    def insert_stage_run(
+        self,
+        *,
+        task_id: int | None,
+        identifier: str | None,
+        track: str | None,
+        stage: str | None,
+        model: str | None,
+        status: str,
+    ) -> int:
+        cur = self.connect().execute(
+            """
+            INSERT INTO stage_runs (
+                created_at, task_id, identifier, track, stage, model, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (utc_now(), task_id, identifier, track, stage, model, status),
+        )
+        self.connect().commit()
+        return int(cur.lastrowid)
+
+    def finish_stage_run(
+        self,
+        run_id: int,
+        *,
+        status: str,
+        artifact_path: str | None = None,
+        summary: str | None = None,
+        output: str | None = None,
+        error: str | None = None,
+        telegram_sent: bool = False,
+    ) -> None:
+        self.connect().execute(
+            """
+            UPDATE stage_runs
+            SET finished_at = ?, status = ?, artifact_path = ?, summary = ?,
+                output = ?, error = ?, telegram_sent = ?
+            WHERE id = ?
+            """,
+            (
+                utc_now(),
+                status,
+                artifact_path,
+                summary,
+                output,
+                error,
+                1 if telegram_sent else 0,
+                run_id,
+            ),
+        )
+        self.connect().commit()
+
+    def active_stage_run(self, task_id: int, stage: str) -> sqlite3.Row | None:
+        return self.connect().execute(
+            """
+            SELECT * FROM stage_runs
+            WHERE task_id = ? AND stage = ? AND status IN ('queued', 'running')
+            ORDER BY id DESC LIMIT 1
+            """,
+            (task_id, stage),
+        ).fetchone()
+
+    def successful_stage_outputs(self, task_id: int) -> list[sqlite3.Row]:
+        return list(
+            self.connect().execute(
+                """
+                SELECT stage, summary, output, artifact_path, finished_at
+                FROM stage_runs
+                WHERE task_id = ? AND status = 'succeeded'
+                ORDER BY id ASC
+                """,
+                (task_id,),
+            ).fetchall()
+        )
+
+    def latest_stage_run(self, task_id: int, stage: str | None = None) -> sqlite3.Row | None:
+        if stage is None:
+            return self.connect().execute(
+                "SELECT * FROM stage_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return self.connect().execute(
+            """
+            SELECT * FROM stage_runs
+            WHERE task_id = ? AND stage = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (task_id, stage),
+        ).fetchone()
 
 
 class TelegramClient:
@@ -831,13 +946,15 @@ def verify_only(settings: Settings) -> int:
             if not isinstance(loaded, dict):
                 problems.append("PROJECT_STATE.yaml must be a mapping")
     telegram = "configured" if _telegram_configured(settings) else "skipped"
+    gemini = "configured" if not is_placeholder(settings.gemini_api_key) else "skipped"
     if problems:
         print("verify: failed")
         for problem in problems:
             print(f"- {problem}")
         print(f"telegram={telegram}")
+        print(f"gemini={gemini}")
         return 1
-    print(f"verify: ok db={db_path} yaml={state_path} telegram={telegram}")
+    print(f"verify: ok db={db_path} yaml={state_path} telegram={telegram} gemini={gemini}")
     return 0
 
 

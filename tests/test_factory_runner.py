@@ -19,7 +19,16 @@ from fastapi.testclient import TestClient
 
 from factory_runner import classify_signature, create_app, main, sign_body
 from gatekeeper import Gatekeeper, Settings, StateStore, TelegramClient, VikunjaClient
-from tests.support import git_stdout, git_subjects, init_repo, read_state, signed_headers, task_body, temporary_env
+from tests.support import (
+    close_app,
+    git_stdout,
+    git_subjects,
+    init_repo,
+    read_state,
+    signed_headers,
+    task_body,
+    temporary_env,
+)
 
 SECRET = "unit-test-webhook-secret"
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,8 +42,7 @@ class HealthAndBindTests(unittest.TestCase):
                 response = client.get("/healthz")
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json(), {"status": "ok", "service": "factory_runner"})
-            app.state.store.close()
-            app.state.gatekeeper.close()
+            close_app(app)
 
     def test_settings_default_to_systemd_bind_and_paths(self) -> None:
         with temporary_env(
@@ -43,6 +51,9 @@ class HealthAndBindTests(unittest.TestCase):
             STATE_DB_PATH=None,
             REPO_ROOT=None,
             HERMES_BOT_USERNAME=None,
+            GEMINI_API_KEY=None,
+            GEMINI_MODEL=None,
+            ARTIFACTS_DIR=None,
         ):
             settings = Settings.from_env()
         self.assertEqual(settings.host, "127.0.0.1")
@@ -50,12 +61,21 @@ class HealthAndBindTests(unittest.TestCase):
         self.assertEqual(settings.state_db_path, "/srv/factory/data/factory_state.db")
         self.assertEqual(settings.repo_root, "/srv/projects/repo")
         self.assertEqual(settings.hermes_bot_username, "hermes-bot")
+        self.assertEqual(settings.gemini_model, "gemini-4-hydrogen")
+        self.assertEqual(settings.gemini_api_key, "")
+        self.assertEqual(settings.artifacts_dir, "")
 
     def test_placeholder_paths_fall_back_to_defaults(self) -> None:
         with temporary_env(STATE_DB_PATH="CHANGE_ME_db", REPO_ROOT="CHANGE_ME_repo"):
             settings = Settings.from_env()
         self.assertEqual(settings.state_db_path, "/srv/factory/data/factory_state.db")
         self.assertEqual(settings.repo_root, "/srv/projects/repo")
+
+    def test_gemini_env_overrides_model_and_keeps_placeholder_key(self) -> None:
+        with temporary_env(GEMINI_API_KEY="CHANGE_ME_gemini", GEMINI_MODEL="gemini-4-neon"):
+            settings = Settings.from_env()
+        self.assertEqual(settings.gemini_api_key, "CHANGE_ME_gemini")
+        self.assertEqual(settings.gemini_model, "gemini-4-neon")
 
     def test_main_passes_loopback_8001_to_uvicorn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,8 +123,7 @@ class HmacTests(unittest.TestCase):
             self.assertEqual(ok.status_code, 202)
             self.assertEqual(ok.json()["status"], "accepted")
             self.assertEqual(ok.json()["action"], "advanced")
-            app.state.store.close()
-            app.state.gatekeeper.close()
+            close_app(app)
 
     def test_placeholder_secret_is_401_even_with_a_matching_mac(self) -> None:
         body = b'{"event_name":"task.updated"}'
@@ -123,8 +142,7 @@ class HmacTests(unittest.TestCase):
                 response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
             self.assertEqual(response.status_code, 400)
             self.assertEqual(app.state.store.connect().execute("SELECT COUNT(*) FROM webhook_events").fetchone()[0], 0)
-            app.state.store.close()
-            app.state.gatekeeper.close()
+            close_app(app)
 
 
 class SqliteIdempotencyTests(unittest.TestCase):
@@ -180,8 +198,7 @@ class SqliteIdempotencyTests(unittest.TestCase):
             self.assertFalse(state["recovery_flags"]["needs_human_gate"])
             count = app.state.store.connect().execute("SELECT COUNT(*) FROM webhook_events").fetchone()[0]
             self.assertEqual(count, 2)
-            app.state.store.close()
-            app.state.gatekeeper.close()
+            close_app(app)
 
     def test_hermes_bot_event_is_accepted_and_dropped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,8 +220,7 @@ class SqliteIdempotencyTests(unittest.TestCase):
             self.assertEqual(response.json()["action"], "hermes_bot")
             self.assertEqual(git_subjects(repo), ["init"])
             self.assertIsNone(read_state(repo).get("active_task"))
-            app.state.store.close()
-            app.state.gatekeeper.close()
+            close_app(app)
 
 
 def _reject_outbound(request: httpx.Request) -> httpx.Response:
@@ -299,8 +315,8 @@ class TelegramPlaceholderTests(unittest.TestCase):
             self.assertEqual(len(alerts), 1)
             self.assertEqual(alerts[0]["alert_type"], "wip_limit")
             self.assertEqual(alerts[0]["telegram_sent"], 0)
-            gate.close()
-            store.close()
+            close_app(app)
+            http.close()
 
 
 class RepoDocContractTests(unittest.TestCase):
@@ -337,6 +353,11 @@ class RepoDocContractTests(unittest.TestCase):
         self.assertIn("30d4654", log)
         self.assertIn("2026-12-16, 11:09 PM MT", log)
         self.assertIn("factory_runner.py", log)
+        env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("GEMINI_API_KEY", env_example)
+        self.assertIn("GEMINI_MODEL", env_example)
+        self.assertIn("GEMINI_API_KEY", runbook)
+        self.assertIn("stage_executor.py", runbook)
 
 
 if __name__ == "__main__":

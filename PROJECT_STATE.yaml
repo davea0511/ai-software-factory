@@ -1,10 +1,10 @@
 project_id: "ai-software-factory"
 version: "2.2.0"
 sync_mode: "one_way_git_to_vikunja"
-pre_effort_utc: "2026-12-17T15:08:52Z"
-pre_effort_sha: "1c1245a35503b74701ed9877dea536cd0a229a28"
-post_effort_utc: "2026-12-17T15:11:30Z"
-post_effort_sha: "805d1aa2bb632e380dea6296a9264600d831e920"
+pre_effort_utc: "2026-12-22T13:04:15Z"
+pre_effort_sha: "d524660f819bb713a5e14e7ffe2c08d87432bfd2"
+post_effort_utc: "2026-12-22T13:04:15Z"
+post_effort_sha: "2a8604accc50d545c48ebd03651bc910f96ae8ac"
 
 recovery_flags:
   high_risk: false
