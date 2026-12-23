@@ -298,13 +298,13 @@ def render_vikunja_comment_html(
     artifact_url: str | None,
     attached: bool = True,
 ) -> str:
-    heading = html.escape(f"{identifier} — {stage}")
+    heading = html.escape(f"Executive Summary: {identifier} — {stage}")
     parts = [f"<h3>{heading}</h3>", outline_to_html(outline)]
     if artifact_url:
         href = html.escape(artifact_url, quote=True)
-        parts.append(f'<p><a href="{href}">Full write-up</a></p>')
+        parts.append(f'<p>Read the <a href="{href}">full write-up</a> for complete details.</p>')
     if attached:
-        parts.append("<p>The raw Markdown file is attached to this card.</p>")
+        parts.append("<p>The complete raw Markdown file is attached to this card.</p>")
     parts.append(f"<p>{html.escape(comment_marker(stage))}</p>")
     return "".join(parts)
 

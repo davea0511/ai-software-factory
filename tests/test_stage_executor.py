@@ -150,10 +150,14 @@ class ExecutiveSummaryTests(unittest.TestCase):
             outline=outline,
             artifact_url="https://example.test/artifacts/track-a/IDEA-0003/01.-raw-concept---thesis.md",
         )
-        self.assertIn("<h3>IDEA-0003 — 01. Raw Concept &amp; Thesis</h3>", with_link)
+        self.assertIn("<h3>Executive Summary: IDEA-0003 — 01. Raw Concept &amp; Thesis</h3>", with_link)
         self.assertIn("<ul><li>Thesis holds.<ul><li>Risk is &lt;script&gt;alert(1)&lt;/script&gt; demand.</li></ul></li>", with_link)
-        self.assertIn('<a href="https://example.test/artifacts/track-a/IDEA-0003/01.-raw-concept---thesis.md">Full write-up</a>', with_link)
-        self.assertIn("The raw Markdown file is attached to this card.", with_link)
+        self.assertIn(
+            '<p>Read the <a href="https://example.test/artifacts/track-a/IDEA-0003/01.-raw-concept---thesis.md">full write-up</a> for complete details.</p>',
+            with_link,
+        )
+        self.assertIn("The complete raw Markdown file is attached to this card.", with_link)
+        self.assertIn("Factory stage write-up: 01. Raw Concept &amp; Thesis", with_link)
         self.assertNotIn("<script>", with_link)
         without_link = render_vikunja_comment_html(
             identifier="IDEA-0003",
@@ -161,8 +165,10 @@ class ExecutiveSummaryTests(unittest.TestCase):
             outline=outline,
             artifact_url=None,
         )
-        self.assertNotIn("Full write-up", without_link)
+        self.assertNotIn("full write-up", without_link)
+        self.assertNotIn("complete details", without_link)
         self.assertNotIn("<a href=", without_link)
+        self.assertIn("The complete raw Markdown file is attached to this card.", without_link)
 
     def test_public_artifact_url_encodes_segments_and_omits_placeholders(self) -> None:
         root = Path("/tmp/artifacts")
@@ -693,7 +699,10 @@ class StageWebhookTests(unittest.TestCase):
             payload = json.loads(comment_req.content)
             self.assertIn("Competitors listed.", payload["comment"])
             self.assertIn("<ul>", payload["comment"])
-            self.assertIn("Full write-up", payload["comment"])
+            self.assertIn("Executive Summary:", payload["comment"])
+            self.assertIn("full write-up", payload["comment"])
+            self.assertIn("complete details", payload["comment"])
+            self.assertIn("The complete raw Markdown file is attached to this card.", payload["comment"])
             self.assertIn("/artifacts/track-a/IDEA-0011/", payload["comment"])
             attach_req = next(item for item in vikunja_calls if str(item.url).endswith("/attachments"))
             self.assertIn("multipart/form-data", attach_req.headers.get("content-type", ""))
