@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -249,6 +250,85 @@ class ViewTaskCountTests(unittest.TestCase):
         client.close()
 
 
+class VikunjaWriteTests(unittest.TestCase):
+    def test_add_comment_puts_json_and_accepts_201(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(201, json={"id": 1, "comment": "saved"})
+
+        client = VikunjaClient(
+            "http://vikunja.test/api/v1",
+            "unit-test-token",
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        self.assertTrue(client.add_comment(3, "<p>Scan complete.</p>"))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].method, "PUT")
+        self.assertTrue(str(seen[0].url).endswith("/tasks/3/comments"))
+        self.assertEqual(seen[0].headers["authorization"], "Bearer unit-test-token")
+        self.assertEqual(seen[0].headers["content-type"], "application/json")
+        self.assertEqual(json_body(seen[0]), {"comment": "<p>Scan complete.</p>"})
+        client.close()
+
+    def test_upload_attachment_puts_multipart_files_field(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json={"success": [{"id": 8}]})
+
+        client = VikunjaClient(
+            "http://vikunja.test/api/v1",
+            "unit-test-token",
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        self.assertTrue(client.upload_attachment(3, "stage.md", "# Write-up\n", "text/markdown"))
+        self.assertEqual(seen[0].method, "PUT")
+        self.assertTrue(str(seen[0].url).endswith("/tasks/3/attachments"))
+        self.assertIn("multipart/form-data", seen[0].headers.get("content-type", ""))
+        self.assertIn(b'name="files"', seen[0].content)
+        self.assertIn(b"stage.md", seen[0].content)
+        self.assertIn(b"# Write-up", seen[0].content)
+        client.close()
+
+    def test_comment_and_attachment_failures_are_secret_safe(self) -> None:
+        token = "unit-secret-token-do-not-log"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url).endswith("/comments"):
+                return httpx.Response(403, json={"message": f"denied {token}"})
+            return httpx.Response(500, json={"message": f"boom {token}"})
+
+        client = VikunjaClient(
+            "http://vikunja.test/api/v1",
+            token,
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        with self.assertLogs("gatekeeper", level="WARNING") as captured:
+            self.assertFalse(client.add_comment(3, "<p>Hi</p>"))
+            self.assertFalse(client.upload_attachment(3, "stage.md", "body"))
+        joined = "\n".join(captured.output)
+        self.assertIn("HTTP 403", joined)
+        self.assertIn("HTTP 500", joined)
+        self.assertNotIn(token, joined)
+        client.close()
+
+    def test_write_methods_skip_placeholder_credentials(self) -> None:
+        def explode(request: httpx.Request) -> httpx.Response:
+            raise AssertionError(f"vikunja should not be called: {request.url}")
+
+        client = VikunjaClient(
+            "http://vikunja.test/api/v1",
+            "CHANGE_ME_token",
+            http=httpx.Client(transport=httpx.MockTransport(explode)),
+        )
+        self.assertFalse(client.add_comment(3, "<p>Hi</p>"))
+        self.assertFalse(client.upload_attachment(3, "stage.md", "body"))
+        client.close()
+
+
 class VerifyOnlyTests(unittest.TestCase):
     def test_verify_only_passes_and_does_not_print_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -300,6 +380,13 @@ class VerifyOnlyTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:
             main([])
         self.assertEqual(raised.exception.code, 2)
+
+
+def json_body(request: httpx.Request) -> dict:
+    loaded = json.loads(request.content)
+    if not isinstance(loaded, dict):
+        raise AssertionError("expected a JSON object")
+    return loaded
 
 
 if __name__ == "__main__":

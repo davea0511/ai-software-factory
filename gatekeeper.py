@@ -6,8 +6,9 @@ Imported by ``factory_runner.py``. Also runs as a dry check after a restore:
 
 Git (``PROJECT_STATE.yaml`` in ``REPO_ROOT``) is the only state that is
 committed. Vikunja is read with a bearer token when a bucket title or WIP
-count is missing from the webhook; this module never writes back to Vikunja
-(ADR-001, one-way mirror, ``hermes-bot`` loop exclusion).
+count is missing from the webhook. After a successful Gemini stage, the
+runner may post a comment and attach the markdown write-up. It still never
+moves cards (ADR-001, one-way mirror, ``hermes-bot`` loop exclusion).
 
 A git commit cannot store its own hash. ``commit_project_state`` commits the
 stage update, then commits ``post_effort_sha`` set to that first commit.
@@ -155,6 +156,7 @@ class Settings:
     gemini_retry_base_delay: float = 1.0
     gemini_retry_max_delay: float = 16.0
     artifacts_dir: str = ""
+    artifacts_public_url: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -183,6 +185,7 @@ class Settings:
                 _env_or_default("GEMINI_RETRY_MAX_DELAY", "16"),
             ),
             artifacts_dir=os.environ.get("ARTIFACTS_DIR", "").strip(),
+            artifacts_public_url=_artifacts_public_url_from_env(),
         )
 
 
@@ -550,7 +553,11 @@ class TelegramClient:
 
 
 class VikunjaClient:
-    """Read-only Vikunja v2 API. Authorization: Bearer ``VIKUNJA_API_TOKEN``."""
+    """Vikunja v2 API. Authorization: Bearer ``VIKUNJA_API_TOKEN``.
+
+    Reads stay the default. ``add_comment`` and ``upload_attachment`` write
+    stage output onto a card. They never move the card.
+    """
 
     def __init__(self, base_url: str, token: str, http: httpx.Client | None = None):
         self.base_url = (base_url or "").strip().rstrip("/")
@@ -567,6 +574,95 @@ class VikunjaClient:
     def get_task(self, task_id: int) -> dict | None:
         payload = self._get(f"/tasks/{task_id}", params={"expand": "buckets"})
         return payload if isinstance(payload, dict) else None
+
+    def list_comments(self, task_id: int) -> list[dict] | None:
+        payload = self._get(f"/tasks/{task_id}/comments")
+        if payload is None:
+            return None
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+        if isinstance(payload, dict):
+            nested = payload.get("comments") or payload.get("data") or []
+            if isinstance(nested, list):
+                return [item for item in nested if isinstance(item, dict)]
+        return None
+
+    def list_attachments(self, task_id: int) -> list[dict] | None:
+        payload = self._get(f"/tasks/{task_id}/attachments")
+        if payload is None:
+            task = self.get_task(task_id)
+            if not isinstance(task, dict):
+                return None
+            nested = task.get("attachments")
+            if nested is None:
+                return []
+            payload = nested
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+        if isinstance(payload, dict):
+            nested = payload.get("attachments") or payload.get("data") or []
+            if isinstance(nested, list):
+                return [item for item in nested if isinstance(item, dict)]
+        return None
+
+    def add_comment(self, task_id: int, comment_html: str) -> bool:
+        """Create a task comment. Vikunja v2.8.0 returns HTTP 201."""
+        if not self.enabled:
+            logger.info("vikunja comment skipped (API URL or token unset)")
+            return False
+        if not isinstance(task_id, int) or isinstance(task_id, bool) or task_id <= 0:
+            logger.warning("vikunja comment skipped: invalid task id")
+            return False
+        response = self._request(
+            "PUT",
+            f"/tasks/{task_id}/comments",
+            json={"comment": comment_html},
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        if response is None:
+            return False
+        if response.status_code not in {200, 201}:
+            logger.warning("vikunja comment for task %s HTTP %s", task_id, response.status_code)
+            return False
+        logger.info("vikunja comment posted for task %s", task_id)
+        return True
+
+    def upload_attachment(
+        self,
+        task_id: int,
+        filename: str,
+        content: str | bytes,
+        content_type: str = "text/markdown",
+    ) -> bool:
+        """Attach a file. Vikunja expects multipart field ``files``."""
+        if not self.enabled:
+            logger.info("vikunja attachment skipped (API URL or token unset)")
+            return False
+        if not isinstance(task_id, int) or isinstance(task_id, bool) or task_id <= 0:
+            logger.warning("vikunja attachment skipped: invalid task id")
+            return False
+        safe_name = Path(filename or "stage.md").name or "stage.md"
+        payload = content.encode("utf-8") if isinstance(content, str) else content
+        response = self._request(
+            "PUT",
+            f"/tasks/{task_id}/attachments",
+            files={"files": (safe_name, payload, content_type or "text/markdown")},
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "application/json",
+            },
+        )
+        if response is None:
+            return False
+        if response.status_code not in {200, 201}:
+            logger.warning("vikunja attachment for task %s HTTP %s", task_id, response.status_code)
+            return False
+        logger.info("vikunja attachment uploaded for task %s", task_id)
+        return True
 
     def bucket_task_count(self, project_id: int, view_id: int, bucket_id: int) -> int | None:
         """Count tasks already in one bucket.
@@ -602,19 +698,13 @@ class VikunjaClient:
         return None
 
     def _get(self, path: str, params: dict | None = None) -> object | None:
-        if not self.enabled:
-            return None
-        if self._http is None:
-            self._http = httpx.Client(timeout=5.0)
-            self._owns_http = True
-        try:
-            response = self._http.get(
-                f"{self.base_url}{path}",
-                params=params,
-                headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json"},
-            )
-        except httpx.HTTPError as exc:
-            logger.warning("vikunja %s failed: %s", path, type(exc).__name__)
+        response = self._request(
+            "GET",
+            path,
+            params=params,
+            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json"},
+        )
+        if response is None:
             return None
         if response.status_code != 200:
             logger.warning("vikunja %s HTTP %s", path, response.status_code)
@@ -623,6 +713,34 @@ class VikunjaClient:
             return response.json()
         except ValueError:
             logger.warning("vikunja %s returned non-JSON", path)
+            return None
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        headers: dict | None = None,
+        json: dict | None = None,
+        files: dict | None = None,
+    ) -> httpx.Response | None:
+        if not self.enabled:
+            return None
+        if self._http is None:
+            self._http = httpx.Client(timeout=15.0)
+            self._owns_http = True
+        try:
+            return self._http.request(
+                method,
+                f"{self.base_url}{path}",
+                params=params,
+                headers=headers,
+                json=json,
+                files=files,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("vikunja %s failed: %s", path, type(exc).__name__)
             return None
 
 
@@ -999,6 +1117,14 @@ def _env_or_default(name: str, default: str) -> str:
     if is_placeholder(value):
         return default
     return value
+
+
+def _artifacts_public_url_from_env() -> str:
+    for name in ("ARTIFACTS_PUBLIC_URL", "ARTIFACTS_BASE_URL"):
+        value = os.environ.get(name, "").strip()
+        if value and not is_placeholder(value):
+            return value.rstrip("/")
+    return ""
 
 
 def _parse_port(value: str) -> int:

@@ -8,6 +8,7 @@ Planning notes that mention a 6 GB box, NVMe swap, or Caddy are stale. Apache/Di
 | :--- | :--- |
 | `/` | `http://127.0.0.1:3456` (Vikunja) |
 | `/webhooks/vikunja` | `http://127.0.0.1:8001/webhooks/vikunja` (`factory_runner.py`) |
+| `/artifacts` | `http://127.0.0.1:8001/artifacts` (read-only markdown viewer; add this Serve route at deploy) |
 
 Deferred work, including backup encryption and the Telegram placeholder guards in the shell scripts, is the checklist [Post-Launch / Deferred Until System Is Live](../../FACTORY_BUILD.md#post-launch--deferred-until-system-is-live). The runner is in service. That checklist is still open, and the night backup stays commented out.
 
@@ -22,7 +23,7 @@ Deferred work, including backup encryption and the Telegram placeholder guards i
 Redeploy from this repo after a code change (leave the unit stopped if a secret still starts with `CHANGE_ME`):
 
 ```bash
-install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py stage_executor.py /srv/factory/
+install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py stage_executor.py backfill_artifact.py /srv/factory/
 systemctl enable --now factory-runner.service
 ```
 
@@ -35,8 +36,8 @@ systemctl enable --now factory-runner.service
 | Variable | Role |
 | :--- | :--- |
 | `VIKUNJA_WEBHOOK_SECRET` | HMAC-SHA256 key for `X-Vikunja-Signature` (hex of the raw body). Unusable secret -> HTTP 401. |
-| `VIKUNJA_API_URL` | API root, e.g. `http://127.0.0.1:3456/api/v1`. GET only, bearer token. |
-| `VIKUNJA_API_TOKEN` | `Authorization: Bearer` for Vikunja v2.8.0. |
+| `VIKUNJA_API_URL` | API root, e.g. `http://127.0.0.1:3456/api/v1`. Bearer token. Reads for gates; comments and attachments after a successful stage. |
+| `VIKUNJA_API_TOKEN` | `Authorization: Bearer` for Vikunja v2.8.0. The `hermes-bot` token needs comment and attachment permissions. |
 | `STATE_DB_PATH` | Default `/srv/factory/data/factory_state.db`. |
 | `REPO_ROOT` | Default `/srv/projects/repo`. |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Skipped by `gatekeeper.py` when empty or `CHANGE_ME...`. |
@@ -47,6 +48,7 @@ systemctl enable --now factory-runner.service
 | `GEMINI_RETRY_BASE_DELAY` | Optional. Default `1` second. First backoff ceiling before jitter. |
 | `GEMINI_RETRY_MAX_DELAY` | Optional. Default `16` seconds. Caps backoff and `Retry-After`. |
 | `ARTIFACTS_DIR` | Optional. Default is an `artifacts` folder beside `STATE_DB_PATH`. |
+| `ARTIFACTS_PUBLIC_URL` | Optional tailnet URL for `/artifacts`, e.g. `https://thetick.tail68a304.ts.net:8443/artifacts`. Empty or `CHANGE_ME` omits the card link. `ARTIFACTS_BASE_URL` is an alias. |
 | `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Code default `127.0.0.1` and `8001`. On `thetick`, `.env` sets `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. The csf rule is `tcp|in|d=8001|s=172.18.0.0/16` (Docker bridge only). |
 
 Webhook results: missing signature or unusable secret -> **401**; signature present but wrong -> **403**; verified event -> **202** (duplicates and `hermes-bot` included). `GET /healthz` returns `{"status":"ok","service":"factory_runner"}`.
@@ -57,7 +59,20 @@ Kanban position comes from `data.task.buckets`, not `task.bucket_id` (that field
 
 Stage commits write `pre_effort_sha` as the parent HEAD, then a follow-up commit stores that first commit in `post_effort_sha`. A commit cannot contain its own hash. `HEAD~1` is the stage change.
 
-Automated stages run Gemini after the webhook returns 202, so Vikunja is not held open for the model call. Temporary Gemini outages (HTTP 429/503, timeouts) are retried with backoff; auth, bad-request, and invalid-model errors fail immediately. Logs and Telegram alerts name the HTTP status or exception type and never include the API key. Human gates stay paused for a person. The runner does not advance a card into or past `08. Human Go/No-Go Review Gate`, `04. Human Gate: Contract Sign-Off`, `07. Human Gate: Diff & Demo Review`, or `09. Mandatory Staging Gate Approval & Release`. After a successful automated stage, Telegram names the next column; a person still moves the card.
+Automated stages run Gemini after the webhook returns 202, so Vikunja is not held open for the model call. Temporary Gemini outages (HTTP 429/503, timeouts) are retried with backoff; auth, bad-request, and invalid-model errors fail immediately. Logs and Telegram alerts name the HTTP status or exception type and never include the API key. Human gates stay paused for a person. The runner does not advance a card into or past `08. Human Go/No-Go Review Gate`, `04. Human Gate: Contract Sign-Off`, `07. Human Gate: Diff & Demo Review`, or `09. Mandatory Staging Gate Approval & Release`. After a successful automated stage, the runner posts a Vikunja comment headed `Executive Summary: {identifier} — {stage}` with a 200-word bullet outline, then attaches the raw `.md` file. If `ARTIFACTS_PUBLIC_URL` is set, the comment says to read the full write-up for complete details and links to `GET /artifacts/...`. The comment also notes that the complete raw Markdown file is attached. A Vikunja comment or attachment failure is logged and named in Telegram; the stage still stays succeeded and the artifact file is kept. Telegram names the next column; a person still moves the card. `hermes-bot` events are ignored, so those writes do not loop.
+
+`GET /artifacts/{path}` serves a saved `.md` file as HTML. `?raw=1` returns the markdown as `text/plain`. Paths that escape `ARTIFACTS_DIR`, non-`.md` files, and missing files are rejected.
+
+To backfill an existing write-up, for example card #3 Stage 01:
+
+```bash
+set -a && source /srv/factory/.env && set +a
+/srv/factory/venv/bin/python3 /srv/factory/backfill_artifact.py \
+  --task-id 3 \
+  --artifact /srv/factory/data/artifacts/track-a/<ident>/01.-raw-concept---thesis.md
+```
+
+Without `--force`, the script skips a comment or attachment that is already on the card.
 
 Dry-run after a restore (no commit, no Telegram):
 

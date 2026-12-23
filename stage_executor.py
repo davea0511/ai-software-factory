@@ -4,12 +4,14 @@ Imported by ``factory_runner.py``. A verified Vikunja webhook still returns
 HTTP 202 after the gatekeeper records the move. Automated AI stages then run
 in a background worker so the webhook is not held open for the model call.
 
-Human gates are never executed here and the worker never writes Vikunja
-cards or advances ``PROJECT_STATE.yaml`` past a gate (ADR-001).
+Human gates are never executed here. After a successful stage the worker may
+post a comment and attach the markdown write-up. It never moves a Vikunja
+card or advances ``PROJECT_STATE.yaml`` past a gate (ADR-001).
 """
 
 from __future__ import annotations
 
+import html
 import logging
 import os
 import random
@@ -22,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 
@@ -32,6 +35,7 @@ from gatekeeper import (
     Settings,
     StateStore,
     TelegramClient,
+    VikunjaClient,
     is_placeholder,
     utc_now,
 )
@@ -48,6 +52,10 @@ TRANSIENT_GEMINI_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 OUTPUT_LIMIT = 100_000
 SUMMARY_LIMIT = 400
 TELEGRAM_LIMIT = 900
+EXECUTIVE_SUMMARY_WORD_LIMIT = 200
+EXECUTIVE_SUMMARY_START = "<<<EXECUTIVE_SUMMARY>>>"
+EXECUTIVE_SUMMARY_END = "<<<END_EXECUTIVE_SUMMARY>>>"
+COMMENT_MARKER_PREFIX = "Factory stage write-up:"
 
 TERMINAL_STAGES = {
     "09. Graduated to PRD / Archived",
@@ -108,6 +116,10 @@ STAGE_BRIEFS: dict[str, str] = {
 }
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+_BULLET_LINE = re.compile(r"^(\s*)([-*•]|\d+[.)])\s+(.*\S.*)$")
+_EXEC_HEADING = re.compile(r"^#{1,3}\s*executive summary\s*$", re.IGNORECASE)
+_MD_HEADING = re.compile(r"^#{1,6}\s+\S")
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
 
 @dataclass(frozen=True)
@@ -168,7 +180,14 @@ def build_prompt(job: StageJob, prior: list[dict[str, str]]) -> str:
         "Produce the deliverable for the current Kanban stage.",
         "Do not move cards, do not approve human gates, and do not claim a deploy happened.",
         "Start with one line: SUMMARY: <one sentence>.",
-        "Then write the stage deliverable in markdown.",
+        "Then write an executive summary outline of 200 words or fewer.",
+        "Use bullets. Nested bullets are allowed when they make the outline clearer.",
+        "Wrap that outline exactly between these two delimiter lines, with no extra heading:",
+        EXECUTIVE_SUMMARY_START,
+        "- first point",
+        "  - nested detail if needed",
+        EXECUTIVE_SUMMARY_END,
+        "Then write the full stage deliverable in markdown.",
         "",
         f"Track: {job.track}",
         f"Stage: {job.stage}",
@@ -198,6 +217,211 @@ def extract_summary(text: str) -> str:
             return _clip(line.split(":", 1)[1].strip() or line, SUMMARY_LIMIT)
     compact = " ".join(text.split())
     return _clip(compact, SUMMARY_LIMIT) or "Stage output saved."
+
+
+def extract_executive_summary(text: str) -> str:
+    """Return a bullet outline of at most 200 words.
+
+    Prefers the delimited executive-summary block. If Gemini omitted it,
+    builds concise bullets from the opening summary and paragraphs.
+    """
+    section = _delimited_executive_summary(text)
+    if section is None:
+        section = _heading_executive_summary(text)
+    outline = _normalize_outline(section) if section else ""
+    if not outline:
+        outline = _fallback_outline(text)
+    return cap_outline_words(outline, EXECUTIVE_SUMMARY_WORD_LIMIT)
+
+
+def cap_outline_words(outline: str, limit: int = EXECUTIVE_SUMMARY_WORD_LIMIT) -> str:
+    """Keep whole words and bullet structure, dropping or trimming overflow."""
+    if limit <= 0:
+        return ""
+    kept: list[str] = []
+    used = 0
+    for raw in outline.splitlines():
+        line = raw.rstrip()
+        if not line.strip():
+            continue
+        words = _outline_words(line)
+        if not words:
+            continue
+        remaining = limit - used
+        if remaining <= 0:
+            break
+        if len(words) <= remaining:
+            kept.append(line)
+            used += len(words)
+            continue
+        trimmed = _trim_outline_line(line, remaining)
+        if trimmed:
+            kept.append(trimmed)
+        break
+    return "\n".join(kept)
+
+
+def outline_word_count(outline: str) -> int:
+    return sum(len(_outline_words(line)) for line in outline.splitlines())
+
+
+def artifacts_public_base(settings: Settings) -> str:
+    value = (settings.artifacts_public_url or "").strip()
+    if not value or is_placeholder(value) or "CHANGE_ME" in value:
+        return ""
+    return value.rstrip("/")
+
+
+def public_artifact_url(settings: Settings, root: Path, path: Path) -> str | None:
+    base = artifacts_public_base(settings)
+    if not base:
+        return None
+    try:
+        relative = path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return None
+    encoded = "/".join(quote(part, safe="") for part in relative.split("/") if part)
+    if not encoded:
+        return None
+    return f"{base}/{encoded}"
+
+
+def comment_marker(stage: str) -> str:
+    return f"{COMMENT_MARKER_PREFIX} {stage}".strip()
+
+
+def render_vikunja_comment_html(
+    *,
+    identifier: str,
+    stage: str,
+    outline: str,
+    artifact_url: str | None,
+    attached: bool = True,
+) -> str:
+    heading = html.escape(f"Executive Summary: {identifier} — {stage}")
+    parts = [f"<h3>{heading}</h3>", outline_to_html(outline)]
+    if artifact_url:
+        href = html.escape(artifact_url, quote=True)
+        parts.append(f'<p>Read the <a href="{href}">full write-up</a> for complete details.</p>')
+    if attached:
+        parts.append("<p>The complete raw Markdown file is attached to this card.</p>")
+    parts.append(f"<p>{html.escape(comment_marker(stage))}</p>")
+    return "".join(parts)
+
+
+def outline_to_html(outline: str) -> str:
+    items = _outline_items(outline)
+    if not items:
+        return "<ul><li>Stage output saved.</li></ul>"
+    min_level = min(level for level, _text in items)
+    items = [(level - min_level, text) for level, text in items]
+    parts: list[str] = []
+    stack_level = -1
+    for level, text in items:
+        if level > stack_level:
+            for _ in range(level - stack_level):
+                parts.append("<ul>")
+            stack_level = level
+        elif level < stack_level:
+            parts.append("</li>")
+            for _ in range(stack_level - level):
+                parts.append("</ul></li>")
+            stack_level = level
+        else:
+            parts.append("</li>")
+        parts.append(f"<li>{html.escape(text)}")
+    parts.append("</li>")
+    while stack_level >= 0:
+        parts.append("</ul>")
+        stack_level -= 1
+        if stack_level >= 0:
+            parts.append("</li>")
+    return "".join(parts)
+
+
+def comment_already_posted(comments: list[dict], stage: str) -> bool:
+    marker = comment_marker(stage)
+    heading_bits = (stage, marker)
+    for item in comments:
+        body = item.get("comment")
+        if not isinstance(body, str):
+            continue
+        if any(bit and bit in body for bit in heading_bits):
+            return True
+    return False
+
+
+def attachment_already_present(attachments: list[dict], filename: str) -> bool:
+    wanted = Path(filename).name
+    for item in attachments:
+        file_info = item.get("file") if isinstance(item.get("file"), dict) else item
+        name = file_info.get("name") if isinstance(file_info, dict) else None
+        if isinstance(name, str) and Path(name).name == wanted:
+            return True
+    return False
+
+
+def publish_stage_writeup(
+    vikunja: VikunjaClient | None,
+    *,
+    task_id: int,
+    identifier: str,
+    stage: str,
+    artifact_text: str,
+    artifact_path: Path,
+    settings: Settings,
+    artifacts_root: Path,
+    skip_existing: bool = False,
+    force: bool = False,
+) -> list[str]:
+    """Post the card comment and attach the markdown file.
+
+    Returns secret-safe warning strings. Failures never raise.
+    """
+    notes: list[str] = []
+    if vikunja is None or not vikunja.enabled:
+        logger.info("vikunja write-up skipped for task %s (API unset)", task_id)
+        return notes
+    outline = extract_executive_summary(artifact_text)
+    artifact_url = public_artifact_url(settings, artifacts_root, artifact_path)
+    comment_html = render_vikunja_comment_html(
+        identifier=identifier,
+        stage=stage,
+        outline=outline,
+        artifact_url=artifact_url,
+        attached=True,
+    )
+    post_comment = True
+    post_attachment = True
+    if skip_existing and not force:
+        comments = vikunja.list_comments(task_id)
+        if comments is None:
+            notes.append("Vikunja comments could not be read; comment was not posted.")
+            logger.warning("vikunja comment list failed for task %s", task_id)
+            post_comment = False
+        elif comment_already_posted(comments, stage):
+            logger.info("vikunja comment already present for task %s %s", task_id, stage)
+            post_comment = False
+        attachments = vikunja.list_attachments(task_id)
+        if attachments is None:
+            logger.warning("vikunja attachment list failed for task %s", task_id)
+        elif attachment_already_present(attachments, artifact_path.name):
+            logger.info("vikunja attachment already present for task %s", task_id)
+            post_attachment = False
+    if post_comment:
+        if not vikunja.add_comment(task_id, comment_html):
+            notes.append("Vikunja comment failed.")
+            logger.warning("vikunja comment failed for task %s stage %s", task_id, stage)
+    if post_attachment:
+        if not vikunja.upload_attachment(
+            task_id,
+            artifact_path.name,
+            artifact_text,
+            content_type="text/markdown",
+        ):
+            notes.append("Vikunja attachment failed.")
+            logger.warning("vikunja attachment failed for task %s stage %s", task_id, stage)
+    return notes
 
 
 def artifact_path_for(root: Path, job: StageJob) -> Path:
@@ -380,11 +604,13 @@ class StageWorker:
         gemini: GeminiClient,
         telegram: TelegramClient,
         artifacts_dir: Path | None = None,
+        vikunja: VikunjaClient | None = None,
     ):
         self.settings = settings
         self.store = store
         self.gemini = gemini
         self.telegram = telegram
+        self.vikunja = vikunja
         self.artifacts_dir = artifacts_dir or artifacts_dir_for(settings)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gemini-stage")
         self._futures: list[Future[None]] = []
@@ -466,8 +692,28 @@ class StageWorker:
         summary = extract_summary(result.text)
         path = artifact_path_for(self.artifacts_dir, job)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_artifact_body(job, result, summary), encoding="utf-8")
-        telegram = self._notify_success(job, summary, path)
+        artifact_text = _artifact_body(job, result, summary)
+        path.write_text(artifact_text, encoding="utf-8")
+        with self.store.lock:
+            self.store.finish_stage_run(
+                run_id,
+                status="succeeded",
+                artifact_path=str(path),
+                summary=summary,
+                output=result.text,
+                telegram_sent=False,
+            )
+        notes = publish_stage_writeup(
+            self.vikunja,
+            task_id=job.task_id,
+            identifier=job.identifier,
+            stage=job.stage,
+            artifact_text=artifact_text,
+            artifact_path=path,
+            settings=self.settings,
+            artifacts_root=self.artifacts_dir,
+        )
+        telegram = self._notify_success(job, summary, path, notes)
         with self.store.lock:
             self.store.finish_stage_run(
                 run_id,
@@ -502,7 +748,13 @@ class StageWorker:
             )
         logger.warning("stage failed task=%s stage=%s error=%s", job.task_id, job.stage, error)
 
-    def _notify_success(self, job: StageJob, summary: str, path: Path) -> SendResult:
+    def _notify_success(
+        self,
+        job: StageJob,
+        summary: str,
+        path: Path,
+        notes: list[str] | None = None,
+    ) -> SendResult:
         upcoming = next_stage(job.track, job.stage)
         lines = [
             f"Factory stage on {os.uname().nodename}",
@@ -510,6 +762,8 @@ class StageWorker:
             summary,
             f"Artifact: {path}",
         ]
+        for note in notes or []:
+            lines.append(note)
         if upcoming and is_human_gate(upcoming):
             lines.append(
                 f"Next is a human gate: {upcoming}. The factory will not advance the card. "
@@ -585,3 +839,136 @@ def _clip(value: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _delimited_executive_summary(text: str) -> str | None:
+    start = text.find(EXECUTIVE_SUMMARY_START)
+    end = text.find(EXECUTIVE_SUMMARY_END)
+    if start == -1 or end == -1 or end <= start:
+        return None
+    return text[start + len(EXECUTIVE_SUMMARY_START) : end].strip()
+
+
+def _heading_executive_summary(text: str) -> str | None:
+    lines = text.splitlines()
+    start = None
+    for index, raw in enumerate(lines):
+        if _EXEC_HEADING.match(raw.strip()):
+            start = index + 1
+            break
+    if start is None:
+        return None
+    collected: list[str] = []
+    for raw in lines[start:]:
+        stripped = raw.strip()
+        if stripped == EXECUTIVE_SUMMARY_END:
+            break
+        if _MD_HEADING.match(stripped) and not _EXEC_HEADING.match(stripped):
+            break
+        collected.append(raw)
+    body = "\n".join(collected).strip()
+    return body or None
+
+
+def _normalize_outline(section: str) -> str:
+    bullets: list[str] = []
+    loose: list[str] = []
+    for raw in section.splitlines():
+        if not raw.strip() or raw.strip() in {EXECUTIVE_SUMMARY_START, EXECUTIVE_SUMMARY_END}:
+            continue
+        match = _BULLET_LINE.match(raw.rstrip())
+        if match:
+            indent = match.group(1).replace("\t", "  ")
+            level = min(3, len(indent) // 2)
+            bullets.append(f"{'  ' * level}- {match.group(3).strip()}")
+            continue
+        if bullets:
+            bullets[-1] = f"{bullets[-1]} {raw.strip()}"
+        else:
+            loose.append(raw.strip())
+    if bullets:
+        return "\n".join(bullets)
+    return _lines_to_bullets(loose)
+
+
+def _fallback_outline(text: str) -> str:
+    summary = extract_summary(text)
+    bullets = [f"- {summary}"] if summary else []
+    body = _strip_prompt_preamble(text)
+    sentences: list[str] = []
+    for paragraph in re.split(r"\n\s*\n", body):
+        compact = " ".join(paragraph.split())
+        if not compact or compact.upper().startswith("SUMMARY:"):
+            continue
+        if compact in {EXECUTIVE_SUMMARY_START, EXECUTIVE_SUMMARY_END}:
+            continue
+        for sentence in _SENTENCE_SPLIT.split(compact):
+            piece = sentence.strip(" -*")
+            if piece and piece != summary:
+                sentences.append(piece)
+        if len(sentences) >= 4:
+            break
+    for sentence in sentences[:4]:
+        bullets.append(f"- {sentence}")
+    if not bullets:
+        bullets.append("- Stage output saved.")
+    return "\n".join(bullets)
+
+
+def _strip_prompt_preamble(text: str) -> str:
+    lines = []
+    skipping_summary_block = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped == EXECUTIVE_SUMMARY_START:
+            skipping_summary_block = True
+            continue
+        if stripped == EXECUTIVE_SUMMARY_END:
+            skipping_summary_block = False
+            continue
+        if skipping_summary_block:
+            continue
+        if stripped.upper().startswith("SUMMARY:"):
+            continue
+        if _EXEC_HEADING.match(stripped):
+            continue
+        lines.append(raw)
+    return "\n".join(lines).strip()
+
+
+def _lines_to_bullets(lines: list[str]) -> str:
+    bullets = [f"- {line.lstrip('-*• ').strip()}" for line in lines if line.strip()]
+    return "\n".join(item for item in bullets if item != "- ")
+
+
+def _outline_items(outline: str) -> list[tuple[int, str]]:
+    items: list[tuple[int, str]] = []
+    for raw in outline.splitlines():
+        match = _BULLET_LINE.match(raw.rstrip())
+        if match:
+            indent = match.group(1).replace("\t", "  ")
+            items.append((min(3, len(indent) // 2), match.group(3).strip()))
+            continue
+        text = raw.strip()
+        if text:
+            items.append((0, text))
+    return items
+
+
+def _outline_words(line: str) -> list[str]:
+    match = _BULLET_LINE.match(line.rstrip())
+    text = match.group(3) if match else line.strip()
+    return text.split()
+
+
+def _trim_outline_line(line: str, remaining: int) -> str:
+    match = _BULLET_LINE.match(line.rstrip())
+    words = _outline_words(line)[:remaining]
+    if not words:
+        return ""
+    body = " ".join(words)
+    if match:
+        indent = match.group(1).replace("\t", "  ")
+        level = min(3, len(indent) // 2)
+        return f"{'  ' * level}- {body}"
+    return f"- {body}"
