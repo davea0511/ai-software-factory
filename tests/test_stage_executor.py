@@ -21,6 +21,8 @@ from stage_executor import (
     build_prompt,
     is_automated_stage,
     is_human_gate,
+    parse_retry_after,
+    retry_delay_seconds,
 )
 from tests.support import close_app, init_repo, read_state, signed_headers, task_body
 
@@ -117,6 +119,170 @@ class GeminiClientTests(unittest.TestCase):
         body = json.loads(seen[0].content)
         self.assertEqual(body["contents"][0]["parts"][0]["text"], "scan the market")
         client.close()
+
+    def test_transient_http_errors_retry_then_succeed(self) -> None:
+        for status in (503, 429, 502):
+            with self.subTest(status=status):
+                calls = {"n": 0}
+                sleeps: list[float] = []
+
+                def handler(request: httpx.Request, status=status) -> httpx.Response:
+                    calls["n"] += 1
+                    if calls["n"] < 3:
+                        return httpx.Response(status, json={"error": {"message": "try later"}})
+                    return gemini_ok("SUMMARY: recovered.\nDone.")
+
+                client = GeminiClient(
+                    GEMINI_KEY,
+                    http=httpx.Client(transport=httpx.MockTransport(handler)),
+                    sleeper=sleeps.append,
+                    rng=_FixedRandom(1.0),
+                    retry_base_delay=1.0,
+                    retry_max_delay=16.0,
+                )
+                result = client.generate("scan")
+                self.assertTrue(result.ok)
+                self.assertIn("recovered.", result.text)
+                self.assertEqual(calls["n"], 3)
+                self.assertEqual(sleeps, [1.0, 2.0])
+                client.close()
+
+    def test_timeout_and_connection_errors_retry_then_succeed(self) -> None:
+        for exc in (
+            httpx.ConnectTimeout("connect timed out"),
+            httpx.ReadTimeout("read timed out"),
+            httpx.ConnectError("connection refused"),
+        ):
+            with self.subTest(error=type(exc).__name__):
+                calls = {"n": 0}
+                sleeps: list[float] = []
+
+                def handler(request: httpx.Request, failure=exc) -> httpx.Response:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise failure
+                    return gemini_ok("SUMMARY: network recovered.\nDone.")
+
+                client = GeminiClient(
+                    GEMINI_KEY,
+                    http=httpx.Client(transport=httpx.MockTransport(handler)),
+                    sleeper=sleeps.append,
+                    rng=_FixedRandom(1.0),
+                )
+                result = client.generate("scan")
+                self.assertTrue(result.ok)
+                self.assertEqual(calls["n"], 2)
+                self.assertEqual(len(sleeps), 1)
+                client.close()
+
+    def test_exhausted_retries_fail_with_a_clear_error(self) -> None:
+        calls = {"n": 0}
+        sleeps: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
+
+        client = GeminiClient(
+            GEMINI_KEY,
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+            max_attempts=3,
+            sleeper=sleeps.append,
+            rng=_FixedRandom(1.0),
+        )
+        with self.assertLogs("stage_executor", level="WARNING") as captured:
+            result = client.generate("scan")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "Gemini HTTP 503 after 3 attempts")
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(len(sleeps), 2)
+        joined = "\n".join(captured.output)
+        self.assertIn("retrying in", joined)
+        self.assertIn("failed after 3 attempts", joined)
+        self.assertNotIn(GEMINI_KEY, joined)
+        client.close()
+
+    def test_permanent_http_errors_are_not_retried(self) -> None:
+        for status in (400, 401, 403, 404):
+            with self.subTest(status=status):
+                calls = {"n": 0}
+
+                def handler(request: httpx.Request, status=status) -> httpx.Response:
+                    calls["n"] += 1
+                    return httpx.Response(
+                        status,
+                        json={"error": {"message": f"denied {GEMINI_KEY}"}},
+                    )
+
+                client = GeminiClient(
+                    GEMINI_KEY,
+                    http=httpx.Client(transport=httpx.MockTransport(handler)),
+                    sleeper=lambda _delay: (_ for _ in ()).throw(AssertionError("should not sleep")),
+                )
+                result = client.generate("scan")
+                self.assertFalse(result.ok)
+                self.assertEqual(result.error, f"Gemini HTTP {status}")
+                self.assertEqual(calls["n"], 1)
+                self.assertNotIn(GEMINI_KEY, result.error)
+                client.close()
+
+    def test_retry_after_header_is_honored_and_capped(self) -> None:
+        calls = {"n": 0}
+        sleeps: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "7"}, json={"error": {}})
+            return gemini_ok("SUMMARY: rate limit cleared.\nDone.")
+
+        client = GeminiClient(
+            GEMINI_KEY,
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+            sleeper=sleeps.append,
+            retry_max_delay=16.0,
+        )
+        result = client.generate("scan")
+        self.assertTrue(result.ok)
+        self.assertEqual(sleeps, [7.0])
+        client.close()
+
+        self.assertEqual(parse_retry_after("7"), 7.0)
+        self.assertIsNone(parse_retry_after("soon"))
+        delay = retry_delay_seconds(
+            1,
+            base_delay=1.0,
+            max_delay=4.0,
+            retry_after=30.0,
+            rng=_FixedRandom(1.0),
+        )
+        self.assertEqual(delay, 4.0)
+
+    def test_error_logs_and_messages_do_not_include_the_api_key(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                401,
+                json={"error": {"message": f"API key not valid: {GEMINI_KEY}"}},
+            )
+
+        client = GeminiClient(
+            GEMINI_KEY,
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        with self.assertLogs("stage_executor", level="WARNING") as captured:
+            result = client.generate("scan")
+        self.assertFalse(result.ok)
+        self.assertNotIn(GEMINI_KEY, result.error)
+        self.assertNotIn(GEMINI_KEY, "\n".join(captured.output))
+        client.close()
+
+
+class _FixedRandom:
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+    def random(self) -> float:
+        return self.value
 
 
 class StageWebhookTests(unittest.TestCase):
@@ -255,11 +421,37 @@ class StageWebhookTests(unittest.TestCase):
             run = app.state.store.latest_stage_run(60)
             self.assertEqual(run["status"], "failed")
             self.assertIn("HTTP 503", run["error"])
+            self.assertIn("after 4 attempts", run["error"])
+            self.assertNotIn(GEMINI_KEY, run["error"])
             alerts = app.state.store.connect().execute(
                 "SELECT alert_type, message FROM gate_alerts"
             ).fetchall()
             self.assertEqual(alerts[0]["alert_type"], "gemini_error")
             self.assertTrue(any(b"Gemini stage failed" in item for item in telegram))
+            close_app(app)
+
+    def test_transient_gemini_error_recovers_and_stage_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = {"n": 0}
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                if "generativelanguage.googleapis.com" in str(request.url):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return httpx.Response(503, json={"error": {"message": "overloaded"}})
+                    return gemini_ok("SUMMARY: Recovered after overload.\nScan finished.")
+                return httpx.Response(200, json={"ok": True})
+
+            app, _repo, _seen = self._app(Path(tmp), handler=handler)
+            body = task_body(stage="02. Market & Competitor Wide Scan", identifier="IDEA-0061", task_id=61)
+            with TestClient(app) as client:
+                response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
+            self.assertEqual(response.status_code, 202)
+            self.assertTrue(app.state.stage_worker.wait_idle())
+            self.assertEqual(calls["n"], 2)
+            run = app.state.store.latest_stage_run(61)
+            self.assertEqual(run["status"], "succeeded")
+            self.assertEqual(run["summary"], "Recovered after overload.")
             close_app(app)
 
     def test_webhook_returns_before_slow_gemini_finishes(self) -> None:
@@ -372,7 +564,12 @@ class StageWebhookTests(unittest.TestCase):
             store,
             telegram=TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id, http=telegram_http),
         )
-        gemini = GeminiClient(settings.gemini_api_key, settings.gemini_model, http=gemini_http)
+        gemini = GeminiClient(
+            settings.gemini_api_key,
+            settings.gemini_model,
+            http=gemini_http,
+            sleeper=lambda _delay: None,
+        )
         app = create_app(settings, gate, gemini=gemini)
         app.state._test_http = (gemini_http, telegram_http)
         return app, repo, seen

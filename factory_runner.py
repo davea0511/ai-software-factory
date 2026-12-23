@@ -34,7 +34,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from gatekeeper import Gatekeeper, GatekeeperError, Settings, StateStore, is_placeholder
-from stage_executor import GeminiClient, StageJob, StageWorker, is_automated_stage, job_from_task
+from stage_executor import (
+    GeminiClient,
+    StageJob,
+    StageWorker,
+    gemini_from_settings,
+    is_automated_stage,
+    job_from_task,
+)
 
 logger = logging.getLogger("factory_runner")
 
@@ -80,7 +87,7 @@ def create_app(
         store = gatekeeper.store
         gate = gatekeeper
     store.init()
-    gemini_client = gemini or GeminiClient(settings.gemini_api_key, settings.gemini_model)
+    gemini_client = gemini or gemini_from_settings(settings)
     worker = stage_worker or StageWorker(settings, store, gemini_client, gate.telegram)
     app = FastAPI(title="factory_runner", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
