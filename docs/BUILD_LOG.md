@@ -70,6 +70,6 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/3 for 
 
 ## 2026-12-22 (MT) — Gemini retry handling
 
-The factory runner now retries temporary Gemini failures instead of failing a Track A or Track B stage on the first HTTP 503, HTTP 429, timeout, or connection error. Retries use exponential backoff with jitter, honor `Retry-After` when Gemini sends it, and stop immediately on permanent errors such as HTTP 400, 401, 403, or 404. Logs and Telegram alerts name the status or exception type and do not include the API key. Optional `.env` knobs are `GEMINI_MAX_ATTEMPTS`, `GEMINI_RETRY_BASE_DELAY`, and `GEMINI_RETRY_MAX_DELAY`.
+Opened pull request https://github.com/davea0511/ai-software-factory/pull/4 for David's review (not merged). The factory runner now retries temporary Gemini failures instead of failing a Track A or Track B stage on the first HTTP 503, HTTP 429, timeout, or connection error. Retries use exponential backoff with jitter, honor `Retry-After` when Gemini sends it, and stop immediately on permanent errors such as HTTP 400, 401, 403, or 404. Logs and Telegram alerts name the status or exception type and do not include the API key. Optional `.env` knobs are `GEMINI_MAX_ATTEMPTS`, `GEMINI_RETRY_BASE_DELAY`, and `GEMINI_RETRY_MAX_DELAY`.
 
 `python3 -m unittest discover -s tests -v`: 44 tests passed.
