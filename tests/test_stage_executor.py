@@ -13,17 +13,26 @@ import httpx
 from fastapi.testclient import TestClient
 
 from factory_runner import create_app
-from gatekeeper import HUMAN_GATES, Gatekeeper, Settings, StateStore, TelegramClient
+from gatekeeper import HUMAN_GATES, Gatekeeper, Settings, StateStore, TelegramClient, VikunjaClient
 from stage_executor import (
+    EXECUTIVE_SUMMARY_END,
+    EXECUTIVE_SUMMARY_START,
     STAGE_BRIEFS,
     GeminiClient,
     StageJob,
     build_prompt,
+    cap_outline_words,
+    extract_executive_summary,
     is_automated_stage,
     is_human_gate,
+    outline_word_count,
     parse_retry_after,
+    public_artifact_url,
+    render_vikunja_comment_html,
     retry_delay_seconds,
 )
+from backfill_artifact import parse_artifact_header
+from stage_executor import publish_stage_writeup
 from tests.support import close_app, init_repo, read_state, signed_headers, task_body
 
 SECRET = "unit-test-webhook-secret"
@@ -81,6 +90,136 @@ class StageClassificationTests(unittest.TestCase):
         self.assertIn("Intake looks ready.", prd)
         self.assertIn("human review gate", risk)
         self.assertIn("08. Human Go/No-Go Review Gate", risk)
+        self.assertIn(EXECUTIVE_SUMMARY_START, market)
+        self.assertIn(EXECUTIVE_SUMMARY_END, market)
+        self.assertIn("200 words or fewer", market)
+        self.assertIn("Nested bullets are allowed", market)
+
+
+class ExecutiveSummaryTests(unittest.TestCase):
+    def test_delimited_outline_is_parsed_and_kept_under_200_words(self) -> None:
+        text = (
+            "SUMMARY: Scan complete.\n\n"
+            f"{EXECUTIVE_SUMMARY_START}\n"
+            "- Market is crowded.\n"
+            "  - Two incumbents own distribution.\n"
+            "- Gap is local inventory sharing.\n"
+            f"{EXECUTIVE_SUMMARY_END}\n\n"
+            "## Deliverable\nLong write-up."
+        )
+        outline = extract_executive_summary(text)
+        self.assertIn("- Market is crowded.", outline)
+        self.assertIn("  - Two incumbents own distribution.", outline)
+        self.assertIn("- Gap is local inventory sharing.", outline)
+        self.assertNotIn("Long write-up.", outline)
+        self.assertLessEqual(outline_word_count(outline), 200)
+
+    def test_missing_section_falls_back_to_opening_summary(self) -> None:
+        text = (
+            "SUMMARY: ICP is neighborhood librarians.\n\n"
+            "They lose tools because checkout is informal. "
+            "A shared catalog would make returns visible.\n\n"
+            "Later sections go into pricing."
+        )
+        outline = extract_executive_summary(text)
+        self.assertTrue(outline.startswith("- ICP is neighborhood librarians."))
+        self.assertIn("checkout is informal", outline)
+        self.assertLessEqual(outline_word_count(outline), 200)
+
+    def test_word_cap_does_not_cut_mid_word_or_drop_bullet_markers(self) -> None:
+        words = [f"word{i}" for i in range(1, 261)]
+        outline = "- " + " ".join(words[:80]) + "\n- " + " ".join(words[80:160]) + "\n- " + " ".join(words[160:])
+        capped = cap_outline_words(outline, 200)
+        self.assertLessEqual(outline_word_count(capped), 200)
+        self.assertGreaterEqual(outline_word_count(capped), 190)
+        for line in capped.splitlines():
+            self.assertTrue(line.startswith("- "))
+            self.assertFalse(line.endswith("wor"))
+        self.assertNotIn("word260", capped)
+        extracted = extract_executive_summary(
+            "SUMMARY: Too long.\n\n"
+            f"{EXECUTIVE_SUMMARY_START}\n{outline}\n{EXECUTIVE_SUMMARY_END}\n"
+        )
+        self.assertLessEqual(outline_word_count(extracted), 200)
+
+    def test_comment_html_nests_escapes_and_includes_or_omits_the_link(self) -> None:
+        outline = "- Thesis holds.\n  - Risk is <script>alert(1)</script> demand.\n- Next is a market scan."
+        with_link = render_vikunja_comment_html(
+            identifier="IDEA-0003",
+            stage="01. Raw Concept & Thesis",
+            outline=outline,
+            artifact_url="https://example.test/artifacts/track-a/IDEA-0003/01.-raw-concept---thesis.md",
+        )
+        self.assertIn("<h3>IDEA-0003 — 01. Raw Concept &amp; Thesis</h3>", with_link)
+        self.assertIn("<ul><li>Thesis holds.<ul><li>Risk is &lt;script&gt;alert(1)&lt;/script&gt; demand.</li></ul></li>", with_link)
+        self.assertIn('<a href="https://example.test/artifacts/track-a/IDEA-0003/01.-raw-concept---thesis.md">Full write-up</a>', with_link)
+        self.assertIn("The raw Markdown file is attached to this card.", with_link)
+        self.assertNotIn("<script>", with_link)
+        without_link = render_vikunja_comment_html(
+            identifier="IDEA-0003",
+            stage="01. Raw Concept & Thesis",
+            outline=outline,
+            artifact_url=None,
+        )
+        self.assertNotIn("Full write-up", without_link)
+        self.assertNotIn("<a href=", without_link)
+
+    def test_public_artifact_url_encodes_segments_and_omits_placeholders(self) -> None:
+        root = Path("/tmp/artifacts")
+        path = root / "track-a" / "IDEA 3" / "01. stage.md"
+        settings = Settings(artifacts_public_url="https://thetick.tail68a304.ts.net:8443/artifacts")
+        url = public_artifact_url(settings, root, path)
+        self.assertEqual(
+            url,
+            "https://thetick.tail68a304.ts.net:8443/artifacts/track-a/IDEA%203/01.%20stage.md",
+        )
+        self.assertIsNone(public_artifact_url(Settings(artifacts_public_url=""), root, path))
+        self.assertIsNone(
+            public_artifact_url(Settings(artifacts_public_url="CHANGE_ME_artifacts_public_url"), root, path)
+        )
+
+
+class BackfillHelperTests(unittest.TestCase):
+    def test_header_parser_and_skip_existing_comment(self) -> None:
+        ident, stage = parse_artifact_header("# IDEA-0003 — 01. Raw Concept & Thesis\n\nBody.\n")
+        self.assertEqual(ident, "IDEA-0003")
+        self.assertEqual(stage, "01. Raw Concept & Thesis")
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(f"{request.method} {request.url.path}")
+            if request.method == "GET" and str(request.url).endswith("/comments"):
+                return httpx.Response(
+                    200,
+                    json=[{"comment": "<p>Factory stage write-up: 01. Raw Concept & Thesis</p>"}],
+                )
+            if request.method == "GET" and str(request.url).endswith("/attachments"):
+                return httpx.Response(200, json=[{"file": {"name": "01.-raw-concept---thesis.md"}}])
+            raise AssertionError(f"unexpected write during skip: {request.method} {request.url}")
+
+        client = VikunjaClient(
+            "http://vikunja.test/api/v1",
+            "unit-vikunja-token",
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "01.-raw-concept---thesis.md"
+            path.write_text("# IDEA-0003 — 01. Raw Concept & Thesis\n\nSUMMARY: Ready.\n", encoding="utf-8")
+            notes = publish_stage_writeup(
+                client,
+                task_id=3,
+                identifier="IDEA-0003",
+                stage="01. Raw Concept & Thesis",
+                artifact_text=path.read_text(encoding="utf-8"),
+                artifact_path=path,
+                settings=Settings(),
+                artifacts_root=Path(tmp),
+                skip_existing=True,
+            )
+        self.assertEqual(notes, [])
+        self.assertTrue(any(item.startswith("GET ") and item.endswith("/comments") for item in calls))
+        self.assertFalse(any(item.startswith("PUT ") for item in calls))
+        client.close()
 
 
 class GeminiClientTests(unittest.TestCase):
@@ -501,6 +640,111 @@ class StageWebhookTests(unittest.TestCase):
             self.assertEqual(len(seen["gemini"]), 1)
             close_app(app)
 
+    def test_success_posts_comment_and_attaches_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vikunja_calls: list[httpx.Request] = []
+            gemini_text = (
+                "SUMMARY: Scan complete.\n\n"
+                "<<<EXECUTIVE_SUMMARY>>>\n"
+                "- Competitors listed.\n"
+                "  - Local gap remains.\n"
+                "<<<END_EXECUTIVE_SUMMARY>>>\n\n"
+                "Full scan."
+            )
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if "generativelanguage.googleapis.com" in url:
+                    return gemini_ok(gemini_text)
+                if "api.telegram.org" in url:
+                    return httpx.Response(200, json={"ok": True})
+                vikunja_calls.append(request)
+                if request.method == "PUT" and url.endswith("/comments"):
+                    return httpx.Response(201, json={"id": 9, "comment": "saved"})
+                if request.method == "PUT" and url.endswith("/attachments"):
+                    return httpx.Response(200, json={"success": [{"id": 4}]})
+                raise AssertionError(f"unexpected outbound call: {request.method} {url}")
+
+            app, _repo, _seen = self._app(
+                Path(tmp),
+                handler=handler,
+                vikunja_url="http://vikunja.test/api/v1",
+                vikunja_token="unit-vikunja-token",
+                artifacts_public_url="https://thetick.tail68a304.ts.net:8443/artifacts",
+            )
+            body = task_body(
+                task_id=11,
+                identifier="IDEA-0011",
+                title="Neighborhood tool library",
+                stage="02. Market & Competitor Wide Scan",
+            )
+            with TestClient(app) as client:
+                response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
+            self.assertEqual(response.status_code, 202)
+            self.assertTrue(app.state.stage_worker.wait_idle())
+            run = app.state.store.latest_stage_run(11)
+            self.assertEqual(run["status"], "succeeded")
+            self.assertTrue(Path(run["artifact_path"]).is_file())
+            methods = [(item.method, str(item.url)) for item in vikunja_calls]
+            self.assertTrue(any(method == "PUT" and url.endswith("/tasks/11/comments") for method, url in methods))
+            self.assertTrue(any(method == "PUT" and url.endswith("/tasks/11/attachments") for method, url in methods))
+            comment_req = next(item for item in vikunja_calls if str(item.url).endswith("/comments"))
+            self.assertEqual(comment_req.headers["authorization"], "Bearer unit-vikunja-token")
+            payload = json.loads(comment_req.content)
+            self.assertIn("Competitors listed.", payload["comment"])
+            self.assertIn("<ul>", payload["comment"])
+            self.assertIn("Full write-up", payload["comment"])
+            self.assertIn("/artifacts/track-a/IDEA-0011/", payload["comment"])
+            attach_req = next(item for item in vikunja_calls if str(item.url).endswith("/attachments"))
+            self.assertIn("multipart/form-data", attach_req.headers.get("content-type", ""))
+            self.assertIn(b'name="files"', attach_req.content)
+            self.assertIn(b"Full scan.", attach_req.content)
+            close_app(app)
+
+    def test_vikunja_comment_or_attachment_failure_keeps_the_succeeded_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            telegram: list[bytes] = []
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if "generativelanguage.googleapis.com" in url:
+                    return gemini_ok("SUMMARY: Scan complete.\nCompetitors listed.")
+                if "api.telegram.org" in url:
+                    telegram.append(request.content)
+                    return httpx.Response(200, json={"ok": True})
+                if url.endswith("/comments"):
+                    return httpx.Response(403, json={"message": "denied unit-vikunja-token"})
+                if url.endswith("/attachments"):
+                    return httpx.Response(500, json={"message": "nope"})
+                raise AssertionError(f"unexpected outbound call: {request.method} {url}")
+
+            app, _repo, _seen = self._app(
+                Path(tmp),
+                handler=handler,
+                vikunja_url="http://vikunja.test/api/v1",
+                vikunja_token="unit-vikunja-token",
+            )
+            body = task_body(task_id=12, identifier="IDEA-0012", stage="02. Market & Competitor Wide Scan")
+            with self.assertLogs("stage_executor", level="WARNING") as captured:
+                with TestClient(app) as client:
+                    response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
+                self.assertEqual(response.status_code, 202)
+                self.assertTrue(app.state.stage_worker.wait_idle())
+            run = app.state.store.latest_stage_run(12)
+            self.assertEqual(run["status"], "succeeded")
+            artifact = Path(run["artifact_path"])
+            self.assertTrue(artifact.is_file())
+            self.assertIn("Competitors listed.", artifact.read_text(encoding="utf-8"))
+            joined = "\n".join(captured.output)
+            self.assertIn("vikunja comment failed", joined)
+            self.assertIn("vikunja attachment failed", joined)
+            self.assertNotIn("unit-vikunja-token", joined)
+            alert = b"\n".join(telegram)
+            self.assertIn(b"Vikunja comment failed.", alert)
+            self.assertIn(b"Vikunja attachment failed.", alert)
+            self.assertNotIn(b"unit-vikunja-token", alert)
+            close_app(app)
+
     def test_risk_stage_success_tells_telegram_the_human_gate_is_next(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app, repo, seen = self._app(Path(tmp), gemini_text="SUMMARY: Risks listed.\nNo blocker found.")
@@ -529,6 +773,9 @@ class StageWebhookTests(unittest.TestCase):
         model: str = "gemini-4-hydrogen",
         gemini_text: str = "SUMMARY: Stage complete.\nOutput.",
         handler=None,
+        vikunja_url: str = "",
+        vikunja_token: str = "",
+        artifacts_public_url: str = "",
     ):
         repo = root / "repo"
         init_repo(repo)
@@ -542,6 +789,9 @@ class StageWebhookTests(unittest.TestCase):
             gemini_api_key=api_key,
             gemini_model=model,
             artifacts_dir=str(artifacts),
+            vikunja_api_url=vikunja_url,
+            vikunja_api_token=vikunja_token,
+            artifacts_public_url=artifacts_public_url,
         )
         seen: dict[str, list] = {"gemini": [], "telegram": []}
 
@@ -558,10 +808,12 @@ class StageWebhookTests(unittest.TestCase):
         transport = httpx.MockTransport(handler or default_handler)
         gemini_http = httpx.Client(transport=transport)
         telegram_http = httpx.Client(transport=httpx.MockTransport(handler or default_handler))
+        vikunja_http = httpx.Client(transport=httpx.MockTransport(handler or default_handler))
         store = StateStore(settings.state_db_path)
         gate = Gatekeeper(
             settings,
             store,
+            vikunja=VikunjaClient(settings.vikunja_api_url, settings.vikunja_api_token, http=vikunja_http),
             telegram=TelegramClient(settings.telegram_bot_token, settings.telegram_chat_id, http=telegram_http),
         )
         gemini = GeminiClient(
@@ -571,5 +823,5 @@ class StageWebhookTests(unittest.TestCase):
             sleeper=lambda _delay: None,
         )
         app = create_app(settings, gate, gemini=gemini)
-        app.state._test_http = (gemini_http, telegram_http)
+        app.state._test_http = (gemini_http, telegram_http, vikunja_http)
         return app, repo, seen

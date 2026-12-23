@@ -73,3 +73,9 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/3 for 
 Opened pull request https://github.com/davea0511/ai-software-factory/pull/4 for David's review (not merged). The factory runner now retries temporary Gemini failures instead of failing a Track A or Track B stage on the first HTTP 503, HTTP 429, timeout, or connection error. Retries use exponential backoff with jitter, honor `Retry-After` when Gemini sends it, and stop immediately on permanent errors such as HTTP 400, 401, 403, or 404. Logs and Telegram alerts name the status or exception type and do not include the API key. Optional `.env` knobs are `GEMINI_MAX_ATTEMPTS`, `GEMINI_RETRY_BASE_DELAY`, and `GEMINI_RETRY_MAX_DELAY`.
 
 `python3 -m unittest discover -s tests -v`: 44 tests passed.
+
+## 2026-12-22 (MT) — Vikunja stage summaries and artifact viewer
+
+Opened a pull request for David's review (not merged) so a completed Gemini stage now posts a Vikunja comment with a bullet executive summary of 200 words or fewer, attaches the raw `.md` write-up, and can link to a private read-only `/artifacts` viewer. Comment or attachment failures are logged without the API token and named in Telegram; the stage still stays succeeded and the saved file is kept. `backfill_artifact.py` can post an existing artifact, such as card #3 Stage 01, and skips a duplicate comment unless `--force` is set. Deploy needs `ARTIFACTS_PUBLIC_URL`, Tailscale Serve `/artifacts` to `127.0.0.1:8001/artifacts`, and comment plus attachment permissions on the `hermes-bot` token.
+
+`python3 -m unittest discover -s tests -v`: 58 tests passed.

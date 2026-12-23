@@ -13,7 +13,7 @@ Always-on factory floor for `ai-software-factory`. The planning baseline in `ARC
 - Host `thetick`: AlmaLinux 8.10 in an OpenVZ container, kernel 4.18, 6 CPU, 10 GB RAM, **no swap** (OpenVZ limitation), 200 GB disk.
 - Docker CE 29.10.2, Compose plugin v5.8.1, overlay2, cgroupfs v1.
 - Reverse proxy is **Tailscale Serve** (`https://thetick.tail68a304.ts.net/`, tailnet-only, Let's Encrypt). DirectAdmin/Apache still owns ports 80 and 443 and was not modified. An unused Apache sample sits at `/srv/factory/apache/factory-proxy.conf.example`.
-- Serve routes: `/` -> `http://127.0.0.1:3456`, `/webhooks/vikunja` -> `http://127.0.0.1:8001/webhooks/vikunja`.
+- Serve routes: `/` -> `http://127.0.0.1:3456`, `/webhooks/vikunja` -> `http://127.0.0.1:8001/webhooks/vikunja`. After this change is deployed, add `/artifacts` -> `http://127.0.0.1:8001/artifacts`.
 - Python 3.11.13 is installed beside the untouched system Python 3.6.8. Venv: `/srv/factory/venv` (`fastapi`, `uvicorn`, `PyYAML`, `httpx`; `sqlite3` is stdlib). Gemini stage calls use `httpx` against the Google Generative Language API.
 - Vikunja v2.8.0 and Postgres 16 from `/srv/factory/vikunja/docker-compose.yml`, bound to `127.0.0.1:3456`, 200 MB memory caps, `registration_enabled: false`. API tokens: `/api/v1/tokens`. Secrets under `/srv/factory/secrets/` mode `0600`.
 - System user `hermes` (nologin). `/srv/factory/data` is `hermes:hermes`. `/srv/factory/.env` is mode `0600`, root-owned, and holds the live Vikunja API token, webhook secret, Telegram settings, and Gemini settings. Those values stay on the VPS. A sample file is `.env.example`.
@@ -23,7 +23,7 @@ Always-on factory floor for `ai-software-factory`. The planning baseline in `ARC
 
 ## 3. Hard Constraints
 - **Compute split:** cloud agents do repo/PR work. This VPS runs Vikunja, `factory_runner.py`, `gatekeeper.py`, webhooks, staging, and single-shot `hermes chat -q` (max 1–2). No Playwright/Chromium and no heavy image builds.
-- **Dual-state:** Git (`PROJECT_STATE.yaml`, <=500 tokens) is canonical. Vikunja is a one-way mirror. `gatekeeper.py` may GET the Vikunja API; it does not write cards back.
+- **Dual-state:** Git (`PROJECT_STATE.yaml`, <=500 tokens) is canonical. Vikunja is a one-way mirror. `gatekeeper.py` may GET the Vikunja API. After a successful Gemini stage the runner may post a comment and attach the markdown write-up. It does not move cards.
 - **Memory:** `free -m` before heavy commands. Abort if available RAM is under 800 MB. There is no swap.
 - **Secrets:** never commit tokens. Placeholders stay `CHANGE_ME...`. Telegram senders must no-op when the token or chat id is empty or starts with `CHANGE_ME`.
 - **Contracts:** `src/contracts/{primitives,entities,local-repo,sync-api}.ts` stay read-only unless `contract_change: true`.
@@ -56,7 +56,7 @@ Board titles the gatekeeper matches (numeric prefix optional, case-insensitive).
 
 Human gates: `08. Human Go/No-Go Review Gate`, `04. Human Gate: Contract Sign-Off`, `07. Human Gate: Diff & Demo Review`, and `09. Mandatory Staging Gate Approval & Release`. Entering one sets `needs_human_gate`, writes `gate_alerts`, and sends Telegram when the bot is configured. The factory does not run Gemini on those columns and does not move a card past them. The backup WIP count calls `GET /projects/{id}/views/{view}/tasks`.
 
-When a card enters an automated Track A or Track B column, `factory_runner.py` still returns HTTP 202, then `stage_executor.py` calls Gemini in the background with `GEMINI_API_KEY` and optional `GEMINI_MODEL` (default `gemini-4-hydrogen`). Transient Gemini failures (HTTP 429/503, timeouts, connection errors) are retried with exponential backoff and jitter; `Retry-After` is honored when present. Permanent errors such as HTTP 400/401/403/404 fail immediately. Stage output is stored in SQLite `stage_runs` and as markdown under `ARTIFACTS_DIR` (default: beside `STATE_DB_PATH`). Telegram gets a short summary, or an error alert if the key is missing or the API call fails after retries. Vikunja cards are not written back. Terminal columns `09. Graduated to PRD / Archived` and `08. Merged & Deployed` do not start a model run.
+When a card enters an automated Track A or Track B column, `factory_runner.py` still returns HTTP 202, then `stage_executor.py` calls Gemini in the background with `GEMINI_API_KEY` and optional `GEMINI_MODEL` (default `gemini-4-hydrogen`). Transient Gemini failures (HTTP 429/503, timeouts, connection errors) are retried with exponential backoff and jitter; `Retry-After` is honored when present. Permanent errors such as HTTP 400/401/403/404 fail immediately. Stage output is stored in SQLite `stage_runs` and as markdown under `ARTIFACTS_DIR` (default: beside `STATE_DB_PATH`). After a successful stage the runner posts a Vikunja comment with a bullet executive summary (200 words or fewer) and attaches the raw `.md` file. `GET /artifacts/{path}` serves that file as read-only HTML. Telegram gets a short summary, or an error alert if the key is missing or the API call fails after retries. Cards are still not moved by the factory. Terminal columns `09. Graduated to PRD / Archived` and `08. Merged & Deployed` do not start a model run.
 
 Repo tests (no VPS required):
 

@@ -57,6 +57,8 @@ class HealthAndBindTests(unittest.TestCase):
             GEMINI_RETRY_BASE_DELAY=None,
             GEMINI_RETRY_MAX_DELAY=None,
             ARTIFACTS_DIR=None,
+            ARTIFACTS_PUBLIC_URL=None,
+            ARTIFACTS_BASE_URL=None,
         ):
             settings = Settings.from_env()
         self.assertEqual(settings.host, "127.0.0.1")
@@ -70,6 +72,7 @@ class HealthAndBindTests(unittest.TestCase):
         self.assertEqual(settings.gemini_retry_base_delay, 1.0)
         self.assertEqual(settings.gemini_retry_max_delay, 16.0)
         self.assertEqual(settings.artifacts_dir, "")
+        self.assertEqual(settings.artifacts_public_url, "")
 
     def test_placeholder_paths_fall_back_to_defaults(self) -> None:
         with temporary_env(STATE_DB_PATH="CHANGE_ME_db", REPO_ROOT="CHANGE_ME_repo"):
@@ -336,6 +339,89 @@ class TelegramPlaceholderTests(unittest.TestCase):
             http.close()
 
 
+class ArtifactViewerTests(unittest.TestCase):
+    def test_html_raw_and_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifacts = root / "artifacts"
+            nested = artifacts / "track-a" / "IDEA-0003"
+            nested.mkdir(parents=True)
+            writeup = nested / "01.-raw-concept---thesis.md"
+            writeup.write_text(
+                "# IDEA-0003 — 01. Raw Concept & Thesis\n\n"
+                "Hello **world** and *friends*.\n\n"
+                "- top\n"
+                "  - nested\n\n"
+                "| Col | Val |\n| --- | --- |\n| A | B |\n\n"
+                "See [docs](https://example.test/docs).\n\n"
+                "```\n<script>alert(1)</script>\n```\n\n"
+                "<img src=x onerror=alert(1)>\n",
+                encoding="utf-8",
+            )
+            (nested / "notes.txt").write_text("nope", encoding="utf-8")
+            outside = root / "outside.md"
+            outside.write_text("# secret\n", encoding="utf-8")
+            (nested / "escape.md").symlink_to(outside)
+            app = self._app(root, artifacts)
+            with TestClient(app) as client:
+                page = client.get("/artifacts/track-a/IDEA-0003/01.-raw-concept---thesis.md")
+                raw = client.get("/artifacts/track-a/IDEA-0003/01.-raw-concept---thesis.md?raw=1")
+                missing = client.get("/artifacts/track-a/IDEA-0003/missing.md")
+                not_md = client.get("/artifacts/track-a/IDEA-0003/notes.txt")
+                traversal = client.get("/artifacts/../outside.md")
+                escaped = client.get("/artifacts/track-a/IDEA-0003/escape.md")
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("text/html", page.headers["content-type"])
+            self.assertIn("<strong>world</strong>", page.text)
+            self.assertIn("<em>friends</em>", page.text)
+            self.assertIn("<ul>", page.text)
+            self.assertIn("<table>", page.text)
+            self.assertIn('href="https://example.test/docs"', page.text)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page.text)
+            self.assertNotIn("<script>alert(1)</script>", page.text)
+            self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page.text)
+            self.assertEqual(raw.status_code, 200)
+            self.assertIn("text/plain", raw.headers["content-type"])
+            self.assertIn("Hello **world**", raw.text)
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(not_md.status_code, 400)
+            self.assertIn(traversal.status_code, {400, 404})
+            self.assertEqual(escaped.status_code, 400)
+            close_app(app)
+
+    def test_resolve_rejects_dotdot_and_non_markdown(self) -> None:
+        from factory_runner import ArtifactAccessError, resolve_artifact_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifacts"
+            root.mkdir()
+            target = root / "ok.md"
+            target.write_text("# ok\n", encoding="utf-8")
+            (root / "nope.txt").write_text("x", encoding="utf-8")
+            self.assertEqual(resolve_artifact_file(root, "ok.md"), target.resolve())
+            with self.assertRaises(ArtifactAccessError) as traversal:
+                resolve_artifact_file(root, "../ok.md")
+            self.assertEqual(traversal.exception.status, 400)
+            with self.assertRaises(ArtifactAccessError) as other:
+                resolve_artifact_file(root, "nope.txt")
+            self.assertEqual(other.exception.status, 400)
+            with self.assertRaises(ArtifactAccessError) as missing:
+                resolve_artifact_file(root, "gone.md")
+            self.assertEqual(missing.exception.status, 404)
+
+    def _app(self, root: Path, artifacts: Path):
+        settings = Settings(
+            webhook_secret=SECRET,
+            state_db_path=str(root / "factory_state.db"),
+            repo_root=str(root / "repo"),
+            telegram_bot_token="CHANGE_ME",
+            telegram_chat_id="CHANGE_ME",
+            artifacts_dir=str(artifacts),
+        )
+        init_repo(Path(settings.repo_root))
+        return create_app(settings)
+
+
 class RepoDocContractTests(unittest.TestCase):
     def test_project_state_records_the_as_built_vps_and_stays_small(self) -> None:
         text = (ROOT / "PROJECT_STATE.yaml").read_text(encoding="utf-8")
@@ -373,6 +459,7 @@ class RepoDocContractTests(unittest.TestCase):
         env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
         self.assertIn("GEMINI_API_KEY", env_example)
         self.assertIn("GEMINI_MODEL", env_example)
+        self.assertIn("ARTIFACTS_PUBLIC_URL", env_example)
         self.assertIn("GEMINI_API_KEY", runbook)
         self.assertIn("stage_executor.py", runbook)
 
