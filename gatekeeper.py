@@ -151,6 +151,9 @@ class Settings:
     hermes_bot_username: str = "hermes-bot"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-4-hydrogen"
+    gemini_max_attempts: int = 4
+    gemini_retry_base_delay: float = 1.0
+    gemini_retry_max_delay: float = 16.0
     artifacts_dir: str = ""
 
     @classmethod
@@ -168,6 +171,17 @@ class Settings:
             hermes_bot_username=_env_or_default("HERMES_BOT_USERNAME", "hermes-bot"),
             gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
             gemini_model=_env_or_default("GEMINI_MODEL", "gemini-4-hydrogen"),
+            gemini_max_attempts=_parse_gemini_max_attempts(
+                _env_or_default("GEMINI_MAX_ATTEMPTS", "4")
+            ),
+            gemini_retry_base_delay=_parse_gemini_delay(
+                "GEMINI_RETRY_BASE_DELAY",
+                _env_or_default("GEMINI_RETRY_BASE_DELAY", "1"),
+            ),
+            gemini_retry_max_delay=_parse_gemini_delay(
+                "GEMINI_RETRY_MAX_DELAY",
+                _env_or_default("GEMINI_RETRY_MAX_DELAY", "16"),
+            ),
             artifacts_dir=os.environ.get("ARTIFACTS_DIR", "").strip(),
         )
 
@@ -995,6 +1009,26 @@ def _parse_port(value: str) -> int:
     if port < 1 or port > 65535:
         raise ValueError(f"FACTORY_BIND_PORT out of range: {port}")
     return port
+
+
+def _parse_gemini_max_attempts(value: str) -> int:
+    try:
+        attempts = int(value)
+    except ValueError as exc:
+        raise ValueError(f"GEMINI_MAX_ATTEMPTS must be an integer, got {value!r}") from exc
+    if attempts < 1 or attempts > 8:
+        raise ValueError(f"GEMINI_MAX_ATTEMPTS out of range: {attempts}")
+    return attempts
+
+
+def _parse_gemini_delay(name: str, value: str) -> float:
+    try:
+        delay = float(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {value!r}") from exc
+    if delay < 0 or delay > 120:
+        raise ValueError(f"{name} out of range: {delay}")
+    return delay
 
 
 def _positive_int(*values: object) -> int | None:

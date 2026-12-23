@@ -43,6 +43,9 @@ systemctl enable --now factory-runner.service
 | `HERMES_BOT_USERNAME` | Default `hermes-bot`. Those events return 202 and are not applied. |
 | `GEMINI_API_KEY` | Google Gemini API key for automated stage work. Empty or `CHANGE_ME...` skips the model call, records a failed `stage_runs` row, and sends a Telegram error when Telegram is configured. |
 | `GEMINI_MODEL` | Optional. Default `gemini-4-hydrogen`. |
+| `GEMINI_MAX_ATTEMPTS` | Optional. Default `4`. Total Gemini tries for one stage, including the first call. |
+| `GEMINI_RETRY_BASE_DELAY` | Optional. Default `1` second. First backoff ceiling before jitter. |
+| `GEMINI_RETRY_MAX_DELAY` | Optional. Default `16` seconds. Caps backoff and `Retry-After`. |
 | `ARTIFACTS_DIR` | Optional. Default is an `artifacts` folder beside `STATE_DB_PATH`. |
 | `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Code default `127.0.0.1` and `8001`. On `thetick`, `.env` sets `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. The csf rule is `tcp|in|d=8001|s=172.18.0.0/16` (Docker bridge only). |
 
@@ -54,7 +57,7 @@ Kanban position comes from `data.task.buckets`, not `task.bucket_id` (that field
 
 Stage commits write `pre_effort_sha` as the parent HEAD, then a follow-up commit stores that first commit in `post_effort_sha`. A commit cannot contain its own hash. `HEAD~1` is the stage change.
 
-Automated stages run Gemini after the webhook returns 202, so Vikunja is not held open for the model call. Human gates stay paused for a person. The runner does not advance a card into or past `08. Human Go/No-Go Review Gate`, `04. Human Gate: Contract Sign-Off`, `07. Human Gate: Diff & Demo Review`, or `09. Mandatory Staging Gate Approval & Release`. After a successful automated stage, Telegram names the next column; a person still moves the card.
+Automated stages run Gemini after the webhook returns 202, so Vikunja is not held open for the model call. Temporary Gemini outages (HTTP 429/503, timeouts) are retried with backoff; auth, bad-request, and invalid-model errors fail immediately. Logs and Telegram alerts name the HTTP status or exception type and never include the API key. Human gates stay paused for a person. The runner does not advance a card into or past `08. Human Go/No-Go Review Gate`, `04. Human Gate: Contract Sign-Off`, `07. Human Gate: Diff & Demo Review`, or `09. Mandatory Staging Gate Approval & Release`. After a successful automated stage, Telegram names the next column; a person still moves the card.
 
 Dry-run after a restore (no commit, no Telegram):
 

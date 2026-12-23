@@ -12,10 +12,15 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import re
 import threading
+import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import httpx
@@ -35,6 +40,11 @@ logger = logging.getLogger("stage_executor")
 
 GEMINI_API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_MAX_ATTEMPTS = 4
+DEFAULT_GEMINI_RETRY_BASE_DELAY = 1.0
+DEFAULT_GEMINI_RETRY_MAX_DELAY = 16.0
+MAX_GEMINI_ATTEMPTS = 8
+TRANSIENT_GEMINI_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 OUTPUT_LIMIT = 100_000
 SUMMARY_LIMIT = 400
 TELEGRAM_LIMIT = 900
@@ -205,12 +215,23 @@ class GeminiClient:
         model: str = DEFAULT_GEMINI_MODEL,
         http: httpx.Client | None = None,
         timeout: float = 90.0,
+        *,
+        max_attempts: int = DEFAULT_GEMINI_MAX_ATTEMPTS,
+        retry_base_delay: float = DEFAULT_GEMINI_RETRY_BASE_DELAY,
+        retry_max_delay: float = DEFAULT_GEMINI_RETRY_MAX_DELAY,
+        sleeper: Callable[[float], None] | None = None,
+        rng: random.Random | None = None,
     ):
         self.api_key = api_key.strip() if api_key else ""
         self.model = (model or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
         self.timeout = timeout
+        self.max_attempts = min(MAX_GEMINI_ATTEMPTS, max(1, int(max_attempts)))
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
+        self.retry_max_delay = max(self.retry_base_delay, float(retry_max_delay))
         self._http = http
         self._owns_http = False
+        self._sleeper = sleeper or time.sleep
+        self._rng = rng or random.Random()
 
     @property
     def configured(self) -> bool:
@@ -222,6 +243,40 @@ class GeminiClient:
         if self._http is None:
             self._http = httpx.Client(timeout=self.timeout)
             self._owns_http = True
+        last = GeminiResult(False, "", "Gemini call failed", self.model)
+        for attempt in range(1, self.max_attempts + 1):
+            last, retryable, retry_after = self._generate_once(prompt)
+            if last.ok:
+                if attempt > 1:
+                    logger.info("gemini request succeeded on attempt %s/%s", attempt, self.max_attempts)
+                return last
+            if not retryable:
+                logger.warning("gemini request failed: %s", last.error)
+                return last
+            if attempt >= self.max_attempts:
+                error = f"{last.error} after {attempt} attempts"
+                logger.warning("gemini request failed after %s attempts: %s", attempt, last.error)
+                return GeminiResult(False, "", error, self.model)
+            delay = retry_delay_seconds(
+                attempt,
+                base_delay=self.retry_base_delay,
+                max_delay=self.retry_max_delay,
+                retry_after=retry_after,
+                rng=self._rng,
+            )
+            logger.warning(
+                "gemini transient error on attempt %s/%s: %s; retrying in %.2fs",
+                attempt,
+                self.max_attempts,
+                last.error,
+                delay,
+            )
+            self._sleeper(delay)
+        return last
+
+    def _generate_once(self, prompt: str) -> tuple[GeminiResult, bool, float | None]:
+        if self._http is None:
+            return GeminiResult(False, "", "Gemini HTTP client is not ready", self.model), False, None
         url = f"{GEMINI_API_ROOT}/models/{self.model}:generateContent"
         try:
             response = self._http.post(
@@ -236,24 +291,83 @@ class GeminiClient:
                 },
             )
         except httpx.HTTPError as exc:
-            logger.warning("gemini request failed: %s", type(exc).__name__)
-            return GeminiResult(False, "", f"Gemini request failed: {type(exc).__name__}", self.model)
+            error = f"Gemini request failed: {type(exc).__name__}"
+            return GeminiResult(False, "", error, self.model), is_transient_gemini_error(exc), None
         if response.status_code != 200:
-            logger.warning("gemini request failed: HTTP %s", response.status_code)
-            return GeminiResult(False, "", f"Gemini HTTP {response.status_code}", self.model)
+            retryable = is_transient_gemini_status(response.status_code)
+            retry_after = parse_retry_after(response.headers.get("retry-after")) if retryable else None
+            error = f"Gemini HTTP {response.status_code}"
+            return GeminiResult(False, "", error, self.model), retryable, retry_after
         try:
             payload = response.json()
         except ValueError:
-            return GeminiResult(False, "", "Gemini returned non-JSON", self.model)
+            return GeminiResult(False, "", "Gemini returned non-JSON", self.model), False, None
         text = _candidate_text(payload)
         if not text:
-            return GeminiResult(False, "", "Gemini returned no text", self.model)
-        return GeminiResult(True, text[:OUTPUT_LIMIT], "", self.model)
+            return GeminiResult(False, "", "Gemini returned no text", self.model), False, None
+        return GeminiResult(True, text[:OUTPUT_LIMIT], "", self.model), False, None
 
     def close(self) -> None:
         if self._owns_http and self._http is not None:
             self._http.close()
             self._http = None
+
+
+def gemini_from_settings(settings: Settings, http: httpx.Client | None = None) -> GeminiClient:
+    return GeminiClient(
+        settings.gemini_api_key,
+        settings.gemini_model,
+        http=http,
+        max_attempts=settings.gemini_max_attempts,
+        retry_base_delay=settings.gemini_retry_base_delay,
+        retry_max_delay=settings.gemini_retry_max_delay,
+    )
+
+
+def is_transient_gemini_status(status_code: int) -> bool:
+    return status_code in TRANSIENT_GEMINI_STATUSES or status_code >= 500
+
+
+def is_transient_gemini_error(exc: BaseException) -> bool:
+    return isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = None
+    if seconds is not None:
+        return seconds if seconds >= 0 else None
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError, IndexError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    delay = (when - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, delay)
+
+
+def retry_delay_seconds(
+    attempt: int,
+    *,
+    base_delay: float,
+    max_delay: float,
+    retry_after: float | None,
+    rng: random.Random,
+) -> float:
+    if retry_after is not None:
+        return min(max(retry_after, 0.0), max_delay)
+    ceiling = min(max_delay, base_delay * (2 ** max(attempt - 1, 0)))
+    if ceiling <= 0:
+        return 0.0
+    return ceiling * (0.5 + 0.5 * rng.random())
 
 
 class StageWorker:

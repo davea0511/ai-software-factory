@@ -67,3 +67,9 @@ Pull request https://github.com/davea0511/ai-software-factory/pull/2 aligns all 
 Opened pull request https://github.com/davea0511/ai-software-factory/pull/3 for David's review (not merged) so moving a card into an automated Track A or Track B column runs Gemini instead of only logging the move. Human gates still pause for a person. The webhook still returns HTTP 202 before the model call finishes. Stage output is saved in SQLite and markdown artifacts, and Telegram gets a short summary or an error if `GEMINI_API_KEY` is missing or the API call fails. `.env.example` documents `GEMINI_API_KEY` and `GEMINI_MODEL`.
 
 `python3 -m unittest discover -s tests -v`: 36 tests passed.
+
+## 2026-12-22 (MT) — Gemini retry handling
+
+Opened pull request https://github.com/davea0511/ai-software-factory/pull/4 for David's review (not merged). The factory runner now retries temporary Gemini failures instead of failing a Track A or Track B stage on the first HTTP 503, HTTP 429, timeout, or connection error. Retries use exponential backoff with jitter, honor `Retry-After` when Gemini sends it, and stop immediately on permanent errors such as HTTP 400, 401, 403, or 404. Logs and Telegram alerts name the status or exception type and do not include the API key. Optional `.env` knobs are `GEMINI_MAX_ATTEMPTS`, `GEMINI_RETRY_BASE_DELAY`, and `GEMINI_RETRY_MAX_DELAY`.
+
+`python3 -m unittest discover -s tests -v`: 44 tests passed.

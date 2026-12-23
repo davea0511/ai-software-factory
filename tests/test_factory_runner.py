@@ -53,6 +53,9 @@ class HealthAndBindTests(unittest.TestCase):
             HERMES_BOT_USERNAME=None,
             GEMINI_API_KEY=None,
             GEMINI_MODEL=None,
+            GEMINI_MAX_ATTEMPTS=None,
+            GEMINI_RETRY_BASE_DELAY=None,
+            GEMINI_RETRY_MAX_DELAY=None,
             ARTIFACTS_DIR=None,
         ):
             settings = Settings.from_env()
@@ -63,6 +66,9 @@ class HealthAndBindTests(unittest.TestCase):
         self.assertEqual(settings.hermes_bot_username, "hermes-bot")
         self.assertEqual(settings.gemini_model, "gemini-4-hydrogen")
         self.assertEqual(settings.gemini_api_key, "")
+        self.assertEqual(settings.gemini_max_attempts, 4)
+        self.assertEqual(settings.gemini_retry_base_delay, 1.0)
+        self.assertEqual(settings.gemini_retry_max_delay, 16.0)
         self.assertEqual(settings.artifacts_dir, "")
 
     def test_placeholder_paths_fall_back_to_defaults(self) -> None:
@@ -76,6 +82,17 @@ class HealthAndBindTests(unittest.TestCase):
             settings = Settings.from_env()
         self.assertEqual(settings.gemini_api_key, "CHANGE_ME_gemini")
         self.assertEqual(settings.gemini_model, "gemini-4-neon")
+
+    def test_gemini_retry_env_overrides_defaults(self) -> None:
+        with temporary_env(
+            GEMINI_MAX_ATTEMPTS="5",
+            GEMINI_RETRY_BASE_DELAY="0.5",
+            GEMINI_RETRY_MAX_DELAY="8",
+        ):
+            settings = Settings.from_env()
+        self.assertEqual(settings.gemini_max_attempts, 5)
+        self.assertEqual(settings.gemini_retry_base_delay, 0.5)
+        self.assertEqual(settings.gemini_retry_max_delay, 8.0)
 
     def test_main_passes_loopback_8001_to_uvicorn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
