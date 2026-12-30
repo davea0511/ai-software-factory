@@ -18,18 +18,24 @@ from stage_executor import (
     EXECUTIVE_SUMMARY_END,
     EXECUTIVE_SUMMARY_START,
     STAGE_BRIEFS,
+    TRACK_A_DISCOVERY_STAGES,
     GeminiClient,
+    GeminiResult,
+    GroundingSource,
     StageJob,
     build_prompt,
     cap_outline_words,
     extract_executive_summary,
+    format_sources_section,
     is_automated_stage,
     is_human_gate,
     outline_word_count,
+    parse_grounding,
     parse_retry_after,
     public_artifact_url,
     render_vikunja_comment_html,
     retry_delay_seconds,
+    web_search_enabled_for,
 )
 from backfill_artifact import parse_artifact_header
 from stage_executor import publish_stage_writeup
@@ -39,11 +45,22 @@ SECRET = "unit-test-webhook-secret"
 GEMINI_KEY = "unit-gemini-key"
 
 
-def gemini_ok(text: str) -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={"candidates": [{"content": {"parts": [{"text": text}], "role": "model"}}]},
-    )
+def gemini_ok(text: str, grounding: dict | None = None) -> httpx.Response:
+    candidate: dict = {"content": {"parts": [{"text": text}], "role": "model"}}
+    if grounding is not None:
+        candidate["groundingMetadata"] = grounding
+    return httpx.Response(200, json={"candidates": [candidate]})
+
+
+SAMPLE_GROUNDING = {
+    "webSearchQueries": ["neighborhood tool library competitors", "tool library pricing"],
+    "groundingChunks": [
+        {"web": {"uri": "https://example.test/tool-library", "title": "Community Tool Library"}},
+        {"web": {"uri": "https://example.test/pricing", "title": "Pricing Page"}},
+        {"web": {"uri": "https://example.test/tool-library", "title": "Duplicate"}},
+        {"web": {"uri": "javascript:alert(1)", "title": "Bad"}},
+    ],
+}
 
 
 class StageClassificationTests(unittest.TestCase):
@@ -94,6 +111,135 @@ class StageClassificationTests(unittest.TestCase):
         self.assertIn(EXECUTIVE_SUMMARY_END, market)
         self.assertIn("200 words or fewer", market)
         self.assertIn("Nested bullets are allowed", market)
+        self.assertNotIn("Live web search is enabled", market)
+        grounded = build_prompt(
+            StageJob(1, "IDEA-1", "Neighborhood tool library", "", "A", "02. Market & Competitor Wide Scan"),
+            [],
+            web_search=True,
+        )
+        self.assertIn("Live web search is enabled", grounded)
+        self.assertIn("Name real companies, products, and public prices", grounded)
+        self.assertIn("Do not claim that you lack web access", grounded)
+        self.assertNotIn("Live web search is enabled", prd)
+
+
+class WebSearchConfigTests(unittest.TestCase):
+    def test_search_defaults_on_for_track_a_discovery_and_off_elsewhere(self) -> None:
+        settings = Settings()
+        for stage in TRACK_A_DISCOVERY_STAGES:
+            self.assertTrue(web_search_enabled_for(stage, settings), stage)
+        self.assertFalse(web_search_enabled_for("02. Modular PRD Drafting", settings))
+        self.assertFalse(web_search_enabled_for("08. Human Go/No-Go Review Gate", settings))
+        self.assertFalse(web_search_enabled_for("01. Backlog & Idea Intake", settings))
+
+    def test_global_toggle_and_stage_list_override_defaults(self) -> None:
+        self.assertFalse(
+            web_search_enabled_for(
+                "02. Market & Competitor Wide Scan",
+                Settings(gemini_web_search=False),
+            )
+        )
+        limited = Settings(
+            gemini_web_search=True,
+            gemini_web_search_stages=("02. Market & Competitor Wide Scan",),
+        )
+        self.assertTrue(web_search_enabled_for("02. Market & Competitor Wide Scan", limited))
+        self.assertFalse(web_search_enabled_for("01. Raw Concept & Thesis", limited))
+        self.assertTrue(web_search_enabled_for("2. Market & Competitor Wide Scan", limited))
+
+
+class GroundingCitationTests(unittest.TestCase):
+    def test_parse_grounding_reads_titles_urls_and_queries(self) -> None:
+        payload = {
+            "candidates": [
+                {
+                    "content": {"parts": [{"text": "Scan."}]},
+                    "groundingMetadata": SAMPLE_GROUNDING,
+                }
+            ]
+        }
+        sources, queries = parse_grounding(payload)
+        self.assertEqual(
+            sources,
+            (
+                GroundingSource("Community Tool Library", "https://example.test/tool-library"),
+                GroundingSource("Pricing Page", "https://example.test/pricing"),
+            ),
+        )
+        self.assertEqual(
+            queries,
+            ("neighborhood tool library competitors", "tool library pricing"),
+        )
+
+    def test_parse_grounding_accepts_snake_case_and_url_citations(self) -> None:
+        payload = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": "Scan.",
+                                "annotations": [
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://example.test/cite",
+                                        "title": "Cited Page",
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                    "grounding_metadata": {
+                        "web_search_queries": ["icp pain points"],
+                        "grounding_chunks": [
+                            {"web": {"uri": "https://example.test/chunk", "title": "Chunk"}}
+                        ],
+                    },
+                }
+            ]
+        }
+        sources, queries = parse_grounding(payload)
+        self.assertEqual(
+            [item.url for item in sources],
+            ["https://example.test/chunk", "https://example.test/cite"],
+        )
+        self.assertEqual(queries, ("icp pain points",))
+
+    def test_missing_grounding_is_handled_and_sources_section_is_optional(self) -> None:
+        sources, queries = parse_grounding({"candidates": [{"content": {"parts": [{"text": "x"}]}}]})
+        self.assertEqual(sources, ())
+        self.assertEqual(queries, ())
+        self.assertEqual(parse_grounding("nope"), ((), ()))
+        self.assertEqual(format_sources_section(GeminiResult(True, "Scan.", "", "gemini-4-hydrogen")), "")
+        empty_search = format_sources_section(
+            GeminiResult(True, "Scan.", "", "gemini-4-hydrogen", web_search=True)
+        )
+        self.assertIn("## Sources", empty_search)
+        self.assertIn("No live web sources were returned for this run.", empty_search)
+        filled = format_sources_section(
+            GeminiResult(
+                True,
+                "Scan.",
+                "",
+                "gemini-4-hydrogen",
+                sources=(GroundingSource("Community Tool Library", "https://example.test/tool-library"),),
+                search_queries=("tool library competitors",),
+                web_search=True,
+            )
+        )
+        self.assertIn("[Community Tool Library](https://example.test/tool-library)", filled)
+        self.assertIn("Search queries: tool library competitors", filled)
+        outline = extract_executive_summary(
+            "SUMMARY: Scan complete.\n\n"
+            f"{EXECUTIVE_SUMMARY_START}\n"
+            "- Competitors listed.\n"
+            f"{EXECUTIVE_SUMMARY_END}\n\n"
+            "Full scan.\n\n"
+            f"{filled}"
+        )
+        self.assertIn("- Competitors listed.", outline)
+        self.assertNotIn("Community Tool Library", outline)
+        self.assertLessEqual(outline_word_count(outline), 200)
 
 
 class ExecutiveSummaryTests(unittest.TestCase):
@@ -263,6 +409,52 @@ class GeminiClientTests(unittest.TestCase):
         self.assertEqual(seen[0].headers["x-goog-api-key"], GEMINI_KEY)
         body = json.loads(seen[0].content)
         self.assertEqual(body["contents"][0]["parts"][0]["text"], "scan the market")
+        self.assertNotIn("tools", body)
+        client.close()
+
+    def test_web_search_sends_google_search_tool_and_reads_sources(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return gemini_ok("SUMMARY: Live scan complete.\nNamed real competitors.", SAMPLE_GROUNDING)
+
+        client = GeminiClient(
+            GEMINI_KEY,
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        result = client.generate("scan the market", web_search=True)
+        self.assertTrue(result.ok)
+        self.assertTrue(result.web_search)
+        self.assertEqual(result.sources[0].url, "https://example.test/tool-library")
+        self.assertEqual(result.search_queries[0], "neighborhood tool library competitors")
+        body = json.loads(seen[0].content)
+        self.assertEqual(body["tools"], [{"google_search": {}}])
+        client.close()
+
+    def test_web_search_retries_keep_the_google_search_tool(self) -> None:
+        calls = {"n": 0}
+        bodies: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            bodies.append(json.loads(request.content))
+            if calls["n"] == 1:
+                return httpx.Response(503, json={"error": {"message": "try later"}})
+            return gemini_ok("SUMMARY: recovered with search.\nDone.", SAMPLE_GROUNDING)
+
+        client = GeminiClient(
+            GEMINI_KEY,
+            http=httpx.Client(transport=httpx.MockTransport(handler)),
+            sleeper=lambda _delay: None,
+            rng=_FixedRandom(1.0),
+        )
+        result = client.generate("scan", web_search=True)
+        self.assertTrue(result.ok)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(bodies[0]["tools"], [{"google_search": {}}])
+        self.assertEqual(bodies[1]["tools"], [{"google_search": {}}])
+        self.assertEqual(result.sources[1].title, "Pricing Page")
         client.close()
 
     def test_transient_http_errors_retry_then_succeed(self) -> None:
@@ -451,6 +643,9 @@ class StageWebhookTests(unittest.TestCase):
             self.assertIn("02. Market & Competitor Wide Scan", prompt)
             self.assertIn("Neighborhood tool library", prompt)
             self.assertIn("Scan the market and competitors", prompt)
+            self.assertIn("Live web search is enabled", prompt)
+            gemini_body = json.loads(seen["gemini"][0].content)
+            self.assertEqual(gemini_body["tools"], [{"google_search": {}}])
             run = app.state.store.latest_stage_run(11, "02. Market & Competitor Wide Scan")
             self.assertIsNotNone(run)
             self.assertEqual(run["status"], "succeeded")
@@ -478,9 +673,12 @@ class StageWebhookTests(unittest.TestCase):
                 response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
             self.assertEqual(response.status_code, 202)
             self.assertTrue(app.state.stage_worker.wait_idle())
-            prompt = json.loads(seen["gemini"][0].content)["contents"][0]["parts"][0]["text"]
+            gemini_body = json.loads(seen["gemini"][0].content)
+            prompt = gemini_body["contents"][0]["parts"][0]["text"]
             self.assertIn("Draft a modular PRD", prompt)
             self.assertIn("FEAT-0022", prompt)
+            self.assertNotIn("Live web search is enabled", prompt)
+            self.assertNotIn("tools", gemini_body)
             run = app.state.store.latest_stage_run(22)
             self.assertEqual(run["status"], "succeeded")
             self.assertEqual(run["track"], "B")
@@ -708,6 +906,104 @@ class StageWebhookTests(unittest.TestCase):
             self.assertIn("multipart/form-data", attach_req.headers.get("content-type", ""))
             self.assertIn(b'name="files"', attach_req.content)
             self.assertIn(b"Full scan.", attach_req.content)
+            self.assertNotIn("example.test/tool-library", payload["comment"])
+            close_app(app)
+
+    def test_track_a_search_appends_sources_and_keeps_executive_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vikunja_calls: list[httpx.Request] = []
+            gemini_text = (
+                "SUMMARY: Scan complete.\n\n"
+                "<<<EXECUTIVE_SUMMARY>>>\n"
+                "- Competitors listed.\n"
+                "  - Local gap remains.\n"
+                "<<<END_EXECUTIVE_SUMMARY>>>\n\n"
+                "Full scan of current competitors."
+            )
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if "generativelanguage.googleapis.com" in url:
+                    return gemini_ok(gemini_text, SAMPLE_GROUNDING)
+                if "api.telegram.org" in url:
+                    return httpx.Response(200, json={"ok": True})
+                vikunja_calls.append(request)
+                if request.method == "PUT" and url.endswith("/comments"):
+                    return httpx.Response(201, json={"id": 9, "comment": "saved"})
+                if request.method == "PUT" and url.endswith("/attachments"):
+                    return httpx.Response(200, json={"success": [{"id": 4}]})
+                raise AssertionError(f"unexpected outbound call: {request.method} {url}")
+
+            app, _repo, _seen = self._app(
+                Path(tmp),
+                handler=handler,
+                vikunja_url="http://vikunja.test/api/v1",
+                vikunja_token="unit-vikunja-token",
+                artifacts_public_url="https://thetick.tail68a304.ts.net:8443/artifacts",
+            )
+            body = task_body(
+                task_id=13,
+                identifier="IDEA-0013",
+                title="Neighborhood tool library",
+                stage="02. Market & Competitor Wide Scan",
+            )
+            with TestClient(app) as client:
+                response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
+            self.assertEqual(response.status_code, 202)
+            self.assertTrue(app.state.stage_worker.wait_idle())
+            run = app.state.store.latest_stage_run(13)
+            artifact = Path(run["artifact_path"]).read_text(encoding="utf-8")
+            self.assertIn("## Sources", artifact)
+            self.assertIn("[Community Tool Library](https://example.test/tool-library)", artifact)
+            self.assertIn("[Pricing Page](https://example.test/pricing)", artifact)
+            comment_req = next(item for item in vikunja_calls if str(item.url).endswith("/comments"))
+            payload = json.loads(comment_req.content)
+            self.assertIn("Competitors listed.", payload["comment"])
+            self.assertIn("Executive Summary:", payload["comment"])
+            self.assertIn("full write-up", payload["comment"])
+            self.assertIn("The complete raw Markdown file is attached to this card.", payload["comment"])
+            self.assertNotIn("Community Tool Library", payload["comment"])
+            attach_req = next(item for item in vikunja_calls if str(item.url).endswith("/attachments"))
+            self.assertIn(b"## Sources", attach_req.content)
+            close_app(app)
+
+    def test_web_search_can_be_disabled_for_a_track_a_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app, _repo, seen = self._app(
+                Path(tmp),
+                gemini_text="SUMMARY: Scan complete.\nCompetitors listed.",
+                gemini_web_search=False,
+            )
+            body = task_body(task_id=14, identifier="IDEA-0014", stage="02. Market & Competitor Wide Scan")
+            with TestClient(app) as client:
+                response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
+            self.assertEqual(response.status_code, 202)
+            self.assertTrue(app.state.stage_worker.wait_idle())
+            gemini_body = json.loads(seen["gemini"][0].content)
+            prompt = gemini_body["contents"][0]["parts"][0]["text"]
+            self.assertNotIn("tools", gemini_body)
+            self.assertNotIn("Live web search is enabled", prompt)
+            artifact = Path(app.state.store.latest_stage_run(14)["artifact_path"]).read_text(encoding="utf-8")
+            self.assertNotIn("## Sources", artifact)
+            close_app(app)
+
+    def test_search_without_grounding_metadata_still_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app, _repo, seen = self._app(
+                Path(tmp),
+                gemini_text="SUMMARY: Scan complete.\nCompetitors listed.",
+            )
+            body = task_body(task_id=15, identifier="IDEA-0015", stage="02. Market & Competitor Wide Scan")
+            with TestClient(app) as client:
+                response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
+            self.assertEqual(response.status_code, 202)
+            self.assertTrue(app.state.stage_worker.wait_idle())
+            self.assertEqual(json.loads(seen["gemini"][0].content)["tools"], [{"google_search": {}}])
+            run = app.state.store.latest_stage_run(15)
+            self.assertEqual(run["status"], "succeeded")
+            artifact = Path(run["artifact_path"]).read_text(encoding="utf-8")
+            self.assertIn("## Sources", artifact)
+            self.assertIn("No live web sources were returned for this run.", artifact)
             close_app(app)
 
     def test_vikunja_comment_or_attachment_failure_keeps_the_succeeded_stage(self) -> None:
@@ -785,6 +1081,8 @@ class StageWebhookTests(unittest.TestCase):
         vikunja_url: str = "",
         vikunja_token: str = "",
         artifacts_public_url: str = "",
+        gemini_web_search: bool = True,
+        gemini_web_search_stages: tuple[str, ...] = (),
     ):
         repo = root / "repo"
         init_repo(repo)
@@ -801,6 +1099,8 @@ class StageWebhookTests(unittest.TestCase):
             vikunja_api_url=vikunja_url,
             vikunja_api_token=vikunja_token,
             artifacts_public_url=artifacts_public_url,
+            gemini_web_search=gemini_web_search,
+            gemini_web_search_stages=gemini_web_search_stages,
         )
         seen: dict[str, list] = {"gemini": [], "telegram": []}
 
