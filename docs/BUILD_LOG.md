@@ -79,3 +79,9 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/4 for 
 Opened pull request https://github.com/davea0511/ai-software-factory/pull/5 for David's review (not merged) so a completed Gemini stage now posts a Vikunja comment headed `Executive Summary` with a bullet outline of 200 words or fewer, links to the full write-up for complete details, attaches the complete raw `.md` file, and can link to a private read-only `/artifacts` viewer. Comment or attachment failures are logged without the API token and named in Telegram; the stage still stays succeeded and the saved file is kept. `backfill_artifact.py` can post an existing artifact, such as card #3 Stage 01, and skips a duplicate comment unless `--force` is set. Deploy needs `ARTIFACTS_PUBLIC_URL`, Tailscale Serve `/artifacts` to `127.0.0.1:8001/artifacts`, and comment plus attachment permissions on the `hermes-bot` token.
 
 `python3 -m unittest discover -s tests -v`: 58 tests passed.
+
+## 2026-12-30 (MT) — Track A live web search
+
+Opened pull request https://github.com/davea0511/ai-software-factory/pull/6 for David's review (not merged) so Track A discovery stages 01-07 call Gemini with Google Search grounding. The runner still uses the existing `GEMINI_API_KEY` and HTTP client. `GEMINI_WEB_SEARCH` defaults to on and can turn search off. `GEMINI_WEB_SEARCH_STAGES` can limit or retarget the stage list. Saved Markdown write-ups append returned source titles and URLs. Track B stays without search unless those stages are named. Retry handling and the Vikunja Executive Summary comment are unchanged. No new Python package is required. Google currently includes 5,000 grounded search queries per month, then bills extra queries.
+
+`python3 -m unittest discover -s tests -v`: 69 tests passed.
