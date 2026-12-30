@@ -85,3 +85,9 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/5 for 
 Opened pull request https://github.com/davea0511/ai-software-factory/pull/6 for David's review (not merged) so Track A discovery stages 01-07 call Gemini with Google Search grounding. The runner still uses the existing `GEMINI_API_KEY` and HTTP client. `GEMINI_WEB_SEARCH` defaults to on and can turn search off. `GEMINI_WEB_SEARCH_STAGES` can limit or retarget the stage list. Saved Markdown write-ups append returned source titles and URLs. Track B stays without search unless those stages are named. Retry handling and the Vikunja Executive Summary comment are unchanged. No new Python package is required. Google currently includes 5,000 grounded search queries per month, then bills extra queries.
 
 `python3 -m unittest discover -s tests -v`: 69 tests passed.
+
+## 2026-12-30 (MT) — Live-search Gemini output token budget
+
+Opened pull request https://github.com/davea0511/ai-software-factory/pull/7 for David's review (not merged). Raised `generationConfig.maxOutputTokens` for Gemini calls that use Google Search grounding from `4096` to `32768`. Track A Stage 02 had failed with `Gemini returned no text` because thinking and search used about 5,051 tokens before any write-up. Calls without search stay at `4096`. Optional `/srv/factory/.env` knob: `GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS` (default `32768`, allowed `1` to `65536`). After deploy, restart `factory-runner.service` and rerun the failed discovery stage.
+
+`python3 -m unittest discover -s tests -v`: 71 tests passed.

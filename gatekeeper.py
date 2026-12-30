@@ -157,6 +157,7 @@ class Settings:
     gemini_retry_max_delay: float = 16.0
     gemini_web_search: bool = True
     gemini_web_search_stages: tuple[str, ...] = ()
+    gemini_web_search_max_output_tokens: int = 32768
     artifacts_dir: str = ""
     artifacts_public_url: str = ""
 
@@ -193,6 +194,9 @@ class Settings:
             ),
             gemini_web_search_stages=_parse_gemini_web_search_stages(
                 os.environ.get("GEMINI_WEB_SEARCH_STAGES", "")
+            ),
+            gemini_web_search_max_output_tokens=_parse_gemini_web_search_max_output_tokens(
+                _env_or_default("GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS", "32768")
             ),
             artifacts_dir=os.environ.get("ARTIFACTS_DIR", "").strip(),
             artifacts_public_url=_artifacts_public_url_from_env(),
@@ -1155,6 +1159,19 @@ def _parse_gemini_max_attempts(value: str) -> int:
     if attempts < 1 or attempts > 8:
         raise ValueError(f"GEMINI_MAX_ATTEMPTS out of range: {attempts}")
     return attempts
+
+
+def _parse_gemini_web_search_max_output_tokens(value: str) -> int:
+    try:
+        tokens = int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS must be an integer, got {value!r}"
+        ) from exc
+    # Stay inside Gemini 4 Hydrogen's default single-segment output cap.
+    if tokens < 1 or tokens > 65536:
+        raise ValueError(f"GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS out of range: {tokens}")
+    return tokens
 
 
 def _parse_gemini_delay(name: str, value: str) -> float:

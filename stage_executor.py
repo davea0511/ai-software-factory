@@ -48,6 +48,8 @@ DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 DEFAULT_GEMINI_MAX_ATTEMPTS = 4
 DEFAULT_GEMINI_RETRY_BASE_DELAY = 1.0
 DEFAULT_GEMINI_RETRY_MAX_DELAY = 16.0
+DEFAULT_GEMINI_MAX_OUTPUT_TOKENS = 4096
+DEFAULT_GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS = 32768
 MAX_GEMINI_ATTEMPTS = 8
 TRANSIENT_GEMINI_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 GEMINI_WEB_SEARCH_TIMEOUT = 120.0
@@ -500,6 +502,7 @@ class GeminiClient:
         retry_max_delay: float = DEFAULT_GEMINI_RETRY_MAX_DELAY,
         sleeper: Callable[[float], None] | None = None,
         rng: random.Random | None = None,
+        web_search_max_output_tokens: int = DEFAULT_GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS,
     ):
         self.api_key = api_key.strip() if api_key else ""
         self.model = (model or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
@@ -507,6 +510,7 @@ class GeminiClient:
         self.max_attempts = min(MAX_GEMINI_ATTEMPTS, max(1, int(max_attempts)))
         self.retry_base_delay = max(0.0, float(retry_base_delay))
         self.retry_max_delay = max(self.retry_base_delay, float(retry_max_delay))
+        self.web_search_max_output_tokens = max(1, int(web_search_max_output_tokens))
         self._http = http
         self._owns_http = False
         self._sleeper = sleeper or time.sleep
@@ -566,9 +570,14 @@ class GeminiClient:
                 None,
             )
         url = f"{GEMINI_API_ROOT}/models/{self.model}:generateContent"
+        max_output_tokens = (
+            self.web_search_max_output_tokens
+            if web_search
+            else DEFAULT_GEMINI_MAX_OUTPUT_TOKENS
+        )
         body: dict[str, object] = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 4096},
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": max_output_tokens},
         }
         if web_search:
             body["tools"] = [{"google_search": {}}]
@@ -631,6 +640,7 @@ def gemini_from_settings(settings: Settings, http: httpx.Client | None = None) -
         max_attempts=settings.gemini_max_attempts,
         retry_base_delay=settings.gemini_retry_base_delay,
         retry_max_delay=settings.gemini_retry_max_delay,
+        web_search_max_output_tokens=settings.gemini_web_search_max_output_tokens,
     )
 
 
