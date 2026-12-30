@@ -56,6 +56,8 @@ class HealthAndBindTests(unittest.TestCase):
             GEMINI_MAX_ATTEMPTS=None,
             GEMINI_RETRY_BASE_DELAY=None,
             GEMINI_RETRY_MAX_DELAY=None,
+            GEMINI_WEB_SEARCH=None,
+            GEMINI_WEB_SEARCH_STAGES=None,
             ARTIFACTS_DIR=None,
             ARTIFACTS_PUBLIC_URL=None,
             ARTIFACTS_BASE_URL=None,
@@ -71,6 +73,8 @@ class HealthAndBindTests(unittest.TestCase):
         self.assertEqual(settings.gemini_max_attempts, 4)
         self.assertEqual(settings.gemini_retry_base_delay, 1.0)
         self.assertEqual(settings.gemini_retry_max_delay, 16.0)
+        self.assertTrue(settings.gemini_web_search)
+        self.assertEqual(settings.gemini_web_search_stages, ())
         self.assertEqual(settings.artifacts_dir, "")
         self.assertEqual(settings.artifacts_public_url, "")
 
@@ -96,6 +100,27 @@ class HealthAndBindTests(unittest.TestCase):
         self.assertEqual(settings.gemini_max_attempts, 5)
         self.assertEqual(settings.gemini_retry_base_delay, 0.5)
         self.assertEqual(settings.gemini_retry_max_delay, 8.0)
+
+    def test_gemini_web_search_env_can_disable_or_limit_stages(self) -> None:
+        with temporary_env(GEMINI_WEB_SEARCH="false"):
+            settings = Settings.from_env()
+        self.assertFalse(settings.gemini_web_search)
+        with temporary_env(
+            GEMINI_WEB_SEARCH="on",
+            GEMINI_WEB_SEARCH_STAGES="2. Market & Competitor Wide Scan, 07. Risk, Legal & Compliance Gate",
+        ):
+            settings = Settings.from_env()
+        self.assertTrue(settings.gemini_web_search)
+        self.assertEqual(
+            settings.gemini_web_search_stages,
+            (
+                "02. Market & Competitor Wide Scan",
+                "07. Risk, Legal & Compliance Gate",
+            ),
+        )
+        with temporary_env(GEMINI_WEB_SEARCH="maybe"):
+            with self.assertRaises(ValueError):
+                Settings.from_env()
 
     def test_main_passes_loopback_8001_to_uvicorn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -459,8 +484,11 @@ class RepoDocContractTests(unittest.TestCase):
         env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
         self.assertIn("GEMINI_API_KEY", env_example)
         self.assertIn("GEMINI_MODEL", env_example)
+        self.assertIn("GEMINI_WEB_SEARCH", env_example)
+        self.assertIn("GEMINI_WEB_SEARCH_STAGES", env_example)
         self.assertIn("ARTIFACTS_PUBLIC_URL", env_example)
         self.assertIn("GEMINI_API_KEY", runbook)
+        self.assertIn("GEMINI_WEB_SEARCH", runbook)
         self.assertIn("stage_executor.py", runbook)
 
 

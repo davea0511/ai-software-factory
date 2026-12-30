@@ -36,6 +36,7 @@ from gatekeeper import (
     StateStore,
     TelegramClient,
     VikunjaClient,
+    identify_stage,
     is_placeholder,
     utc_now,
 )
@@ -49,6 +50,8 @@ DEFAULT_GEMINI_RETRY_BASE_DELAY = 1.0
 DEFAULT_GEMINI_RETRY_MAX_DELAY = 16.0
 MAX_GEMINI_ATTEMPTS = 8
 TRANSIENT_GEMINI_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+GEMINI_WEB_SEARCH_TIMEOUT = 120.0
+MAX_GROUNDING_SOURCES = 20
 OUTPUT_LIMIT = 100_000
 SUMMARY_LIMIT = 400
 TELEGRAM_LIMIT = 900
@@ -62,6 +65,19 @@ TERMINAL_STAGES = {
     "08. Merged & Deployed",
 }
 
+# Automated Track A discovery columns. Human gates and Track B stay off
+# unless GEMINI_WEB_SEARCH_STAGES names them.
+TRACK_A_DISCOVERY_STAGES = (
+    "01. Raw Concept & Thesis",
+    "02. Market & Competitor Wide Scan",
+    "03. ICP & Pain-Point Validation",
+    "04. Unit Economics & Pricing Stress-Test",
+    "05. Technical Feasibility & Moat Audit",
+    "06. Go-to-Market & Distribution Fit",
+    "07. Risk, Legal & Compliance Gate",
+)
+DEFAULT_WEB_SEARCH_STAGES = frozenset(TRACK_A_DISCOVERY_STAGES)
+
 # Stage-specific work. Keys are the canonical titles from ``TRACKS``.
 STAGE_BRIEFS: dict[str, str] = {
     "01. Raw Concept & Thesis": (
@@ -69,16 +85,18 @@ STAGE_BRIEFS: dict[str, str] = {
         "and the riskiest assumption. List what must be true for the idea to deserve a market scan."
     ),
     "02. Market & Competitor Wide Scan": (
-        "Scan the market and competitors. Name the category, substitutes, and the "
-        "gaps a new entrant could occupy. Separate evidence from guesses."
+        "Scan the market and competitors. Name the category, real current competitors "
+        "and substitutes, public pricing when it is available, and the gaps a new "
+        "entrant could occupy. Separate evidence from guesses."
     ),
     "03. ICP & Pain-Point Validation": (
         "Define the ideal customer profile and the painful jobs-to-be-done. "
         "Say how the pain would be validated and what would falsify the ICP."
     ),
     "04. Unit Economics & Pricing Stress-Test": (
-        "Stress-test pricing and unit economics. Cover willingness to pay, cost to serve, "
-        "gross margin, and the conditions under which the model breaks."
+        "Stress-test pricing and unit economics. Cover willingness to pay, current "
+        "competitor or substitute prices, cost to serve, gross margin, and the "
+        "conditions under which the model breaks."
     ),
     "05. Technical Feasibility & Moat Audit": (
         "Audit technical feasibility and defensibility. Note build complexity, "
@@ -89,7 +107,8 @@ STAGE_BRIEFS: dict[str, str] = {
         "and why that channel fits this ICP."
     ),
     "07. Risk, Legal & Compliance Gate": (
-        "List material product, legal, privacy, and compliance risks. "
+        "List material product, legal, privacy, and compliance risks, including "
+        "current rules that apply to this product and market. "
         "Flag anything that should block a human Go/No-Go. This is analysis, not legal advice."
     ),
     "01. Backlog & Idea Intake": (
@@ -133,11 +152,20 @@ class StageJob:
 
 
 @dataclass(frozen=True)
+class GroundingSource:
+    title: str
+    url: str
+
+
+@dataclass(frozen=True)
 class GeminiResult:
     ok: bool
     text: str
     error: str
     model: str
+    sources: tuple[GroundingSource, ...] = ()
+    search_queries: tuple[str, ...] = ()
+    web_search: bool = False
 
 
 def is_human_gate(stage: str | None) -> bool:
@@ -152,6 +180,22 @@ def is_automated_stage(stage: str | None) -> bool:
     if not stage or is_human_gate(stage) or is_terminal_stage(stage):
         return False
     return stage in STAGE_BRIEFS
+
+
+def web_search_stages_for(settings: Settings) -> frozenset[str]:
+    if settings.gemini_web_search_stages:
+        return frozenset(settings.gemini_web_search_stages)
+    return DEFAULT_WEB_SEARCH_STAGES
+
+
+def web_search_enabled_for(stage: str | None, settings: Settings) -> bool:
+    if not stage or not settings.gemini_web_search:
+        return False
+    wanted = web_search_stages_for(settings)
+    if stage in wanted:
+        return True
+    identified = identify_stage(stage)
+    return bool(identified) and identified[1] in wanted
 
 
 def next_stage(track: str | None, stage: str | None) -> str | None:
@@ -173,7 +217,7 @@ def artifacts_dir_for(settings: Settings) -> Path:
     return Path(settings.state_db_path).expanduser().resolve().parent / "artifacts"
 
 
-def build_prompt(job: StageJob, prior: list[dict[str, str]]) -> str:
+def build_prompt(job: StageJob, prior: list[dict[str, str]], *, web_search: bool = False) -> str:
     brief = STAGE_BRIEFS.get(job.stage, "Complete the work required by this factory stage.")
     lines = [
         "You are the Leanative factory stage worker.",
@@ -202,6 +246,17 @@ def build_prompt(job: StageJob, prior: list[dict[str, str]]) -> str:
             snippet = (item.get("summary") or item.get("output") or "").strip()
             lines.append(f"- {item.get('stage')}: {snippet[:500]}")
     lines.extend(["", "Stage assignment:", brief])
+    if web_search:
+        lines.extend(
+            [
+                "",
+                "Live web search is enabled for this stage.",
+                "Use Google Search to look up current competitors, pricing, market facts, and compliance information.",
+                "Name real companies, products, and public prices. Do not invent placeholder or archetype competitors.",
+                "Cite the sources you used. Do not claim that you lack web access.",
+                "Separate verified facts from remaining guesses.",
+            ]
+        )
     upcoming = next_stage(job.track, job.stage)
     if upcoming:
         lines.extend(["", f"The next board column is: {upcoming}."])
@@ -461,15 +516,15 @@ class GeminiClient:
     def configured(self) -> bool:
         return not is_placeholder(self.api_key)
 
-    def generate(self, prompt: str) -> GeminiResult:
+    def generate(self, prompt: str, *, web_search: bool = False) -> GeminiResult:
         if not self.configured:
             return GeminiResult(False, "", "GEMINI_API_KEY is missing or still CHANGE_ME", self.model)
         if self._http is None:
             self._http = httpx.Client(timeout=self.timeout)
             self._owns_http = True
-        last = GeminiResult(False, "", "Gemini call failed", self.model)
+        last = GeminiResult(False, "", "Gemini call failed", self.model, web_search=web_search)
         for attempt in range(1, self.max_attempts + 1):
-            last, retryable, retry_after = self._generate_once(prompt)
+            last, retryable, retry_after = self._generate_once(prompt, web_search=web_search)
             if last.ok:
                 if attempt > 1:
                     logger.info("gemini request succeeded on attempt %s/%s", attempt, self.max_attempts)
@@ -480,7 +535,7 @@ class GeminiClient:
             if attempt >= self.max_attempts:
                 error = f"{last.error} after {attempt} attempts"
                 logger.warning("gemini request failed after %s attempts: %s", attempt, last.error)
-                return GeminiResult(False, "", error, self.model)
+                return GeminiResult(False, "", error, self.model, web_search=web_search)
             delay = retry_delay_seconds(
                 attempt,
                 base_delay=self.retry_base_delay,
@@ -498,10 +553,26 @@ class GeminiClient:
             self._sleeper(delay)
         return last
 
-    def _generate_once(self, prompt: str) -> tuple[GeminiResult, bool, float | None]:
+    def _generate_once(
+        self,
+        prompt: str,
+        *,
+        web_search: bool = False,
+    ) -> tuple[GeminiResult, bool, float | None]:
         if self._http is None:
-            return GeminiResult(False, "", "Gemini HTTP client is not ready", self.model), False, None
+            return (
+                GeminiResult(False, "", "Gemini HTTP client is not ready", self.model, web_search=web_search),
+                False,
+                None,
+            )
         url = f"{GEMINI_API_ROOT}/models/{self.model}:generateContent"
+        body: dict[str, object] = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 4096},
+        }
+        if web_search:
+            body["tools"] = [{"google_search": {}}]
+        timeout = max(self.timeout, GEMINI_WEB_SEARCH_TIMEOUT) if web_search else self.timeout
         try:
             response = self._http.post(
                 url,
@@ -509,27 +580,42 @@ class GeminiClient:
                     "Content-Type": "application/json",
                     "x-goog-api-key": self.api_key,
                 },
-                json={
-                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.4, "maxOutputTokens": 4096},
-                },
+                json=body,
+                timeout=timeout,
             )
         except httpx.HTTPError as exc:
             error = f"Gemini request failed: {type(exc).__name__}"
-            return GeminiResult(False, "", error, self.model), is_transient_gemini_error(exc), None
+            return (
+                GeminiResult(False, "", error, self.model, web_search=web_search),
+                is_transient_gemini_error(exc),
+                None,
+            )
         if response.status_code != 200:
             retryable = is_transient_gemini_status(response.status_code)
             retry_after = parse_retry_after(response.headers.get("retry-after")) if retryable else None
             error = f"Gemini HTTP {response.status_code}"
-            return GeminiResult(False, "", error, self.model), retryable, retry_after
+            return GeminiResult(False, "", error, self.model, web_search=web_search), retryable, retry_after
         try:
             payload = response.json()
         except ValueError:
-            return GeminiResult(False, "", "Gemini returned non-JSON", self.model), False, None
+            return GeminiResult(False, "", "Gemini returned non-JSON", self.model, web_search=web_search), False, None
         text = _candidate_text(payload)
         if not text:
-            return GeminiResult(False, "", "Gemini returned no text", self.model), False, None
-        return GeminiResult(True, text[:OUTPUT_LIMIT], "", self.model), False, None
+            return GeminiResult(False, "", "Gemini returned no text", self.model, web_search=web_search), False, None
+        sources, queries = parse_grounding(payload) if web_search else ((), ())
+        return (
+            GeminiResult(
+                True,
+                text[:OUTPUT_LIMIT],
+                "",
+                self.model,
+                sources=sources,
+                search_queries=queries,
+                web_search=web_search,
+            ),
+            False,
+            None,
+        )
 
     def close(self) -> None:
         if self._owns_http and self._http is not None:
@@ -684,8 +770,9 @@ class StageWorker:
         if not self.gemini.configured:
             self._fail(run_id, job, "GEMINI_API_KEY is missing or still CHANGE_ME")
             return
-        prompt = build_prompt(job, prior)
-        result = self.gemini.generate(prompt)
+        use_search = web_search_enabled_for(job.stage, self.settings)
+        prompt = build_prompt(job, prior, web_search=use_search)
+        result = self.gemini.generate(prompt, web_search=use_search)
         if not result.ok:
             self._fail(run_id, job, result.error or "Gemini call failed")
             return
@@ -822,8 +909,84 @@ def _candidate_text(payload: object) -> str:
     return "\n".join(chunks).strip()
 
 
+def parse_grounding(payload: object) -> tuple[tuple[GroundingSource, ...], tuple[str, ...]]:
+    """Read source URLs/titles and search queries from a generateContent payload.
+
+    Missing or malformed grounding metadata returns empty tuples.
+    """
+    candidate = _first_candidate(payload)
+    if candidate is None:
+        return (), ()
+    sources: list[GroundingSource] = []
+    seen: set[str] = set()
+    metadata = _mapping(candidate, "groundingMetadata", "grounding_metadata")
+    if metadata is not None:
+        chunks = metadata.get("groundingChunks")
+        if not isinstance(chunks, list):
+            chunks = metadata.get("grounding_chunks")
+        if isinstance(chunks, list):
+            for chunk in chunks:
+                _collect_source(sources, seen, chunk)
+    citations = _mapping(candidate, "citationMetadata", "citation_metadata")
+    if citations is not None:
+        raw_sources = citations.get("citationSources")
+        if not isinstance(raw_sources, list):
+            raw_sources = citations.get("citation_sources")
+        if isinstance(raw_sources, list):
+            for item in raw_sources:
+                _collect_source(sources, seen, item)
+    content = candidate.get("content")
+    if isinstance(content, dict):
+        parts = content.get("parts")
+        if isinstance(parts, list):
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                annotations = part.get("annotations")
+                if isinstance(annotations, list):
+                    for annotation in annotations:
+                        _collect_source(sources, seen, annotation)
+                citation = part.get("urlCitation") or part.get("url_citation")
+                if citation is not None:
+                    _collect_source(sources, seen, citation)
+    queries: list[str] = []
+    if metadata is not None:
+        raw_queries = metadata.get("webSearchQueries")
+        if not isinstance(raw_queries, list):
+            raw_queries = metadata.get("web_search_queries")
+        if isinstance(raw_queries, list):
+            seen_queries: set[str] = set()
+            for item in raw_queries:
+                if not isinstance(item, str):
+                    continue
+                query = " ".join(item.split())
+                if not query or query in seen_queries:
+                    continue
+                seen_queries.add(query)
+                queries.append(query)
+    return tuple(sources[:MAX_GROUNDING_SOURCES]), tuple(queries)
+
+
+def format_sources_section(result: GeminiResult) -> str:
+    """Markdown Sources block. Empty when search was off and no sources exist."""
+    if not result.web_search and not result.sources:
+        return ""
+    lines = ["## Sources", ""]
+    if result.sources:
+        lines.append("Live web search sources returned by Gemini:")
+        lines.append("")
+        for source in result.sources:
+            label = _markdown_label(source.title or source.url)
+            lines.append(f"- [{label}]({source.url})")
+    elif result.web_search:
+        lines.append("No live web sources were returned for this run.")
+    if result.search_queries:
+        lines.extend(["", "Search queries: " + "; ".join(result.search_queries)])
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def _artifact_body(job: StageJob, result: GeminiResult, summary: str) -> str:
-    return (
+    body = (
         f"# {job.identifier} — {job.stage}\n\n"
         f"- Track: {job.track}\n"
         f"- Title: {job.title or '(untitled)'}\n"
@@ -832,6 +995,63 @@ def _artifact_body(job: StageJob, result: GeminiResult, summary: str) -> str:
         f"- Summary: {summary}\n\n"
         f"{result.text.rstrip()}\n"
     )
+    sources = format_sources_section(result)
+    if sources:
+        return body.rstrip() + "\n\n" + sources
+    return body
+
+
+def _first_candidate(payload: object) -> dict | None:
+    if not isinstance(payload, dict):
+        return None
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return None
+    first = candidates[0]
+    return first if isinstance(first, dict) else None
+
+
+def _mapping(payload: dict, *names: str) -> dict | None:
+    for name in names:
+        value = payload.get(name)
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _collect_source(sources: list[GroundingSource], seen: set[str], item: object) -> None:
+    if not isinstance(item, dict) or len(sources) >= MAX_GROUNDING_SOURCES:
+        return
+    web = item.get("web") if isinstance(item.get("web"), dict) else None
+    retrieved = item.get("retrievedContext")
+    if not isinstance(retrieved, dict):
+        retrieved = item.get("retrieved_context") if isinstance(item.get("retrieved_context"), dict) else None
+    nested = web or retrieved or item
+    url = _http_url(
+        nested.get("uri")
+        or nested.get("url")
+        or nested.get("sourceUri")
+        or nested.get("source_uri")
+    )
+    if not url or url in seen:
+        return
+    title = nested.get("title")
+    label = title.strip() if isinstance(title, str) and title.strip() else url
+    seen.add(url)
+    sources.append(GroundingSource(label, url))
+
+
+def _http_url(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    url = value.strip()
+    if url.startswith(("https://", "http://")):
+        return url
+    return ""
+
+
+def _markdown_label(value: str) -> str:
+    return value.replace("[", "\\[").replace("]", "\\]").replace("\n", " ").strip() or "source"
 
 
 def _clip(value: str, limit: int) -> str:

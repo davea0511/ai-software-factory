@@ -155,6 +155,8 @@ class Settings:
     gemini_max_attempts: int = 4
     gemini_retry_base_delay: float = 1.0
     gemini_retry_max_delay: float = 16.0
+    gemini_web_search: bool = True
+    gemini_web_search_stages: tuple[str, ...] = ()
     artifacts_dir: str = ""
     artifacts_public_url: str = ""
 
@@ -183,6 +185,14 @@ class Settings:
             gemini_retry_max_delay=_parse_gemini_delay(
                 "GEMINI_RETRY_MAX_DELAY",
                 _env_or_default("GEMINI_RETRY_MAX_DELAY", "16"),
+            ),
+            gemini_web_search=_parse_gemini_flag(
+                "GEMINI_WEB_SEARCH",
+                os.environ.get("GEMINI_WEB_SEARCH", ""),
+                default=True,
+            ),
+            gemini_web_search_stages=_parse_gemini_web_search_stages(
+                os.environ.get("GEMINI_WEB_SEARCH_STAGES", "")
             ),
             artifacts_dir=os.environ.get("ARTIFACTS_DIR", "").strip(),
             artifacts_public_url=_artifacts_public_url_from_env(),
@@ -1155,6 +1165,78 @@ def _parse_gemini_delay(name: str, value: str) -> float:
     if delay < 0 or delay > 120:
         raise ValueError(f"{name} out of range: {delay}")
     return delay
+
+
+def _parse_gemini_flag(name: str, value: str, *, default: bool) -> bool:
+    text = value.strip().lower()
+    if not text:
+        return default
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be true or false, got {value!r}")
+
+
+def _parse_gemini_web_search_stages(value: str) -> tuple[str, ...]:
+    text = value.strip()
+    if not text:
+        return ()
+    chunks = [part.strip() for part in re.split(r"[|;]", text) if part.strip()] if re.search(r"[|;]", text) else [text]
+    stages: list[str] = []
+    seen: set[str] = set()
+    for chunk in chunks:
+        identified = identify_stage(chunk)
+        matched = [identified[1]] if identified else _known_stages_in(chunk)
+        if not matched:
+            matched = [chunk]
+        for canonical in matched:
+            if canonical in seen:
+                continue
+            seen.add(canonical)
+            stages.append(canonical)
+    return tuple(stages)
+
+
+def _known_stages_in(text: str) -> list[str]:
+    """Find known board titles inside a free-form stage list.
+
+    Stage titles can contain commas, so a comma-separated list cannot be
+    split blindly. Longer titles are matched first.
+    """
+    haystack = text.casefold()
+    ranked: list[tuple[int, str, str]] = []
+    for stages in TRACKS.values():
+        for stage in stages:
+            ranked.append((len(stage), stage, stage.casefold()))
+            short = _STAGE_PREFIX.sub("", stage).strip()
+            if short and short != stage:
+                ranked.append((len(short), stage, short.casefold()))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    found: list[tuple[int, str]] = []
+    occupied = [False] * len(haystack)
+    for _length, canonical, needle in ranked:
+        start = 0
+        while True:
+            index = haystack.find(needle, start)
+            if index < 0:
+                break
+            end = index + len(needle)
+            if not any(occupied[index:end]):
+                for pos in range(index, end):
+                    occupied[pos] = True
+                found.append((index, canonical))
+                break
+            start = index + 1
+    found.sort(key=lambda item: item[0])
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for _index, canonical in found:
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        ordered.append(canonical)
+    return ordered
 
 
 def _positive_int(*values: object) -> int | None:
