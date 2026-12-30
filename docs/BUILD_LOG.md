@@ -88,6 +88,6 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/6 for 
 
 ## 2026-12-30 (MT) — Live-search Gemini output token budget
 
-Raised `generationConfig.maxOutputTokens` for Gemini calls that use Google Search grounding from `4096` to `32768`. Track A Stage 02 had failed with `Gemini returned no text` because thinking and search used about 5,051 tokens before any write-up. Calls without search stay at `4096`. Optional `/srv/factory/.env` knob: `GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS` (default `32768`, allowed `1` to `65536`). After deploy, restart `factory-runner.service` and rerun the failed discovery stage.
+Opened pull request https://github.com/davea0511/ai-software-factory/pull/7 for David's review (not merged). Raised `generationConfig.maxOutputTokens` for Gemini calls that use Google Search grounding from `4096` to `32768`. Track A Stage 02 had failed with `Gemini returned no text` because thinking and search used about 5,051 tokens before any write-up. Calls without search stay at `4096`. Optional `/srv/factory/.env` knob: `GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS` (default `32768`, allowed `1` to `65536`). After deploy, restart `factory-runner.service` and rerun the failed discovery stage.
 
 `python3 -m unittest discover -s tests -v`: 71 tests passed.
