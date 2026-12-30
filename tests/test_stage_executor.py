@@ -24,6 +24,7 @@ from stage_executor import (
     GroundingSource,
     StageJob,
     build_prompt,
+    gemini_from_settings,
     cap_outline_words,
     extract_executive_summary,
     format_sources_section,
@@ -39,7 +40,7 @@ from stage_executor import (
 )
 from backfill_artifact import parse_artifact_header
 from stage_executor import publish_stage_writeup
-from tests.support import close_app, init_repo, read_state, signed_headers, task_body
+from tests.support import close_app, init_repo, read_state, signed_headers, task_body, temporary_env
 
 SECRET = "unit-test-webhook-secret"
 GEMINI_KEY = "unit-gemini-key"
@@ -410,6 +411,7 @@ class GeminiClientTests(unittest.TestCase):
         body = json.loads(seen[0].content)
         self.assertEqual(body["contents"][0]["parts"][0]["text"], "scan the market")
         self.assertNotIn("tools", body)
+        self.assertEqual(body["generationConfig"]["maxOutputTokens"], 4096)
         client.close()
 
     def test_web_search_sends_google_search_tool_and_reads_sources(self) -> None:
@@ -430,7 +432,38 @@ class GeminiClientTests(unittest.TestCase):
         self.assertEqual(result.search_queries[0], "neighborhood tool library competitors")
         body = json.loads(seen[0].content)
         self.assertEqual(body["tools"], [{"google_search": {}}])
+        self.assertEqual(body["generationConfig"]["maxOutputTokens"], 32768)
         client.close()
+
+    def test_web_search_max_output_tokens_respects_env_override(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return gemini_ok("SUMMARY: Live scan complete.\nNamed real competitors.", SAMPLE_GROUNDING)
+
+        with temporary_env(
+            GEMINI_API_KEY=GEMINI_KEY,
+            GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS="16384",
+        ):
+            settings = Settings.from_env()
+            client = gemini_from_settings(
+                settings,
+                http=httpx.Client(transport=httpx.MockTransport(handler)),
+            )
+            search_result = client.generate("scan the market", web_search=True)
+            plain_result = client.generate("draft the prd", web_search=False)
+            client.close()
+
+        self.assertTrue(search_result.ok)
+        self.assertTrue(plain_result.ok)
+        self.assertEqual(len(seen), 2)
+        search_body = json.loads(seen[0].content)
+        plain_body = json.loads(seen[1].content)
+        self.assertEqual(search_body["generationConfig"]["maxOutputTokens"], 16384)
+        self.assertEqual(plain_body["generationConfig"]["maxOutputTokens"], 4096)
+        self.assertEqual(search_body["tools"], [{"google_search": {}}])
+        self.assertNotIn("tools", plain_body)
 
     def test_web_search_retries_keep_the_google_search_tool(self) -> None:
         calls = {"n": 0}
@@ -454,6 +487,8 @@ class GeminiClientTests(unittest.TestCase):
         self.assertEqual(calls["n"], 2)
         self.assertEqual(bodies[0]["tools"], [{"google_search": {}}])
         self.assertEqual(bodies[1]["tools"], [{"google_search": {}}])
+        self.assertEqual(bodies[0]["generationConfig"]["maxOutputTokens"], 32768)
+        self.assertEqual(bodies[1]["generationConfig"]["maxOutputTokens"], 32768)
         self.assertEqual(result.sources[1].title, "Pricing Page")
         client.close()
 

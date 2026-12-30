@@ -58,6 +58,7 @@ class HealthAndBindTests(unittest.TestCase):
             GEMINI_RETRY_MAX_DELAY=None,
             GEMINI_WEB_SEARCH=None,
             GEMINI_WEB_SEARCH_STAGES=None,
+            GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS=None,
             ARTIFACTS_DIR=None,
             ARTIFACTS_PUBLIC_URL=None,
             ARTIFACTS_BASE_URL=None,
@@ -75,6 +76,7 @@ class HealthAndBindTests(unittest.TestCase):
         self.assertEqual(settings.gemini_retry_max_delay, 16.0)
         self.assertTrue(settings.gemini_web_search)
         self.assertEqual(settings.gemini_web_search_stages, ())
+        self.assertEqual(settings.gemini_web_search_max_output_tokens, 32768)
         self.assertEqual(settings.artifacts_dir, "")
         self.assertEqual(settings.artifacts_public_url, "")
 
@@ -119,6 +121,17 @@ class HealthAndBindTests(unittest.TestCase):
             ),
         )
         with temporary_env(GEMINI_WEB_SEARCH="maybe"):
+            with self.assertRaises(ValueError):
+                Settings.from_env()
+
+    def test_gemini_web_search_max_output_tokens_env_override(self) -> None:
+        with temporary_env(GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS="16384"):
+            settings = Settings.from_env()
+        self.assertEqual(settings.gemini_web_search_max_output_tokens, 16384)
+        with temporary_env(GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS="nope"):
+            with self.assertRaises(ValueError):
+                Settings.from_env()
+        with temporary_env(GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS="70000"):
             with self.assertRaises(ValueError):
                 Settings.from_env()
 
@@ -486,9 +499,11 @@ class RepoDocContractTests(unittest.TestCase):
         self.assertIn("GEMINI_MODEL", env_example)
         self.assertIn("GEMINI_WEB_SEARCH", env_example)
         self.assertIn("GEMINI_WEB_SEARCH_STAGES", env_example)
+        self.assertIn("GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS", env_example)
         self.assertIn("ARTIFACTS_PUBLIC_URL", env_example)
         self.assertIn("GEMINI_API_KEY", runbook)
         self.assertIn("GEMINI_WEB_SEARCH", runbook)
+        self.assertIn("GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS", runbook)
         self.assertIn("stage_executor.py", runbook)
 
 
