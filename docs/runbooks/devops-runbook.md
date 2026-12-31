@@ -71,6 +71,7 @@ systemctl enable --now factory-runner.service
 | Track A bucket migrate | Dry run: `/srv/factory/venv/bin/python /srv/factory/migrate_track_a_buckets.py`. Apply with `--apply`. It renames buckets and inserts `02. Market Landscape & Trends`. It does not move cards. System `python3` on the VPS is 3.6.8; use the venv interpreter. |
 | Product migrate | `/srv/factory/venv/bin/python /srv/factory/product_tracker.py migrate --slug leanative-com`. Remaps old stage titles and adds the new Stage 02 as not run. |
 | Landscape backfill | `/srv/factory/venv/bin/python /srv/factory/product_tracker.py backfill-landscape --slug leanative-com`. Runs the new stage later without moving the card backward. |
+| Landscape reparse | `/srv/factory/venv/bin/python /srv/factory/product_tracker.py reparse-landscape --slug leanative-com`. Rebuilds the landscape report and database from the saved write-up. It does not call Gemini. If the raw write-up was not saved, the command says so. |
 | `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Code default `127.0.0.1` and `8001`. On `thetick`, `.env` sets `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. The csf rule is `tcp|in|d=8001|s=172.18.0.0/16` (Docker bridge only). |
 
 Webhook results: missing signature or unusable secret -> **401**; signature present but wrong -> **403**; verified event -> **202** (duplicates and `hermes-bot` included). `GET /healthz` returns `{"status":"ok","service":"factory_runner"}`.

@@ -2,7 +2,7 @@
 # JSON Schema draft-07, also usable as an OpenAPI components document.
 # Product PROJECT_STATE.yaml files, pricing scenario arrays, and competitor.db
 # tables are all described here. Keep this file as the source of truth.
-# Schema version 1.5.0.
+# Schema version 1.5.1.
 
 $schema: "http://json-schema.org/draft-07/schema#"
 $id: "https://leanative.local/schema/PRODUCT_STATE_SCHEMA.yaml"
@@ -10,7 +10,7 @@ title: Factory Product State Schema
 description: >
   Canonical fields for a per-product PROJECT_STATE.yaml, the seven commerce
   pricing scenario arrays, and the per-product SQLite competitor.db tables.
-  Schema version 1.5.0. New sections must be added to this file on purpose.
+  Schema version 1.5.1. New sections must be added to this file on purpose.
   productState allows extra top-level fields so a later migration can land
   before every reader is updated.
 
@@ -1475,6 +1475,12 @@ definitions:
         type: string
       name:
         type: string
+      description:
+        type: string
+        description: Short product description used by stage prompts. Empty when unset.
+      analysis_focus:
+        type: string
+        description: Optional focus placed at the top of the landscape prompt. Empty when unset.
       owner:
         type: string
       created_at:

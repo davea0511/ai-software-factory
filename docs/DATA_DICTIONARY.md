@@ -4,7 +4,7 @@ This document matches `schema/PRODUCT_STATE_SCHEMA.yaml`. Use it when reading or
 
 The factory's own root `PROJECT_STATE.yaml` is a separate operations file. Product repos use the fields below.
 
-Schema version: `1.5.0`
+Schema version: `1.5.1`
 
 New sections must be added to the schema on purpose. `productState` still allows extra top-level fields so a migration can land before every reader is updated.
 
@@ -16,6 +16,8 @@ New sections must be added to the schema on purpose. `productState` still allows
 | `product_id` | string | yes | Stable product id, usually the Vikunja identifier. |
 | `slug` | string | yes | Filesystem-safe folder name for the product repo. |
 | `name` | string | yes | Human product name. |
+| `description` | string | no | Short product description. The landscape prompt uses it so the model analyzes the business, not only the website. |
+| `analysis_focus` | string | no | Optional focus. When set, it is placed at the top of the landscape prompt. |
 | `owner` | string | yes | Person or role that owns the product. |
 | `created_at` | UTC timestamp | yes | When the product record was created. |
 | `updated_at` | UTC timestamp | yes | When the product record last changed. |
@@ -384,4 +386,4 @@ Existing product repos, including `leanative-com`, upgrade without data loss:
 /srv/factory/venv/bin/python /srv/factory/product_tracker.py migrate --slug leanative-com
 ```
 
-That command rewrites old status values, decision ids, reason objects, and feature-summary keys. It also remaps old Track A stage titles to the 1.5 numbering and adds `02. Market Landscape & Trends` as not run. It renames `data/pricing.db` to `data/competitor.db` with `git mv` so history is kept, adds new columns, and recomputes noteworthy flags. Earlier competitor rows stay. Running it again does not rename a second time or drop rows.
+That command rewrites old status values, decision ids, reason objects, and feature-summary keys. It also remaps old Track A stage titles to the 1.5 numbering and adds `02. Market Landscape & Trends` as not run. If both landscape report files exist, it removes the stray `docs/discovery/02.-market-landscape-trends.md` copy and keeps `docs/discovery/02-market-landscape-trends.md`. It renames `data/pricing.db` to `data/competitor.db` with `git mv` so history is kept, adds new columns, and recomputes noteworthy flags. Earlier competitor rows stay. Running it again does not rename a second time or drop rows.

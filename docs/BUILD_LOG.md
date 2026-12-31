@@ -133,3 +133,7 @@ Opened a follow-up after pull request 12 merged. The Stage 02 card lists widespr
 Opened a follow-up after pull request 13 merged. Track A now has a new Stage 02, Market Landscape and Trends. The old stages 02 through 07 moved to 03 through 08. The human Go/No-Go gate is now 09, and Graduated is 10. Schema version is 1.5.0. Existing product state remaps on migrate. The Vikunja bucket script has a dry run and does not move cards.
 
 `python3 -m unittest discover -s tests -v`: 124 tests passed.
+
+## 2026-12-31 (MT) — Landscape backfill fixes
+
+Opened a follow-up after pull request 14 merged. The landscape parser now accepts the key names Gemini actually returned, the prompt lists the exact keys, the backfill posts the card summary, and a reparse command rebuilds the report from the saved write-up without calling Gemini. Schema version is 1.5.1.
