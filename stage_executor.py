@@ -834,6 +834,7 @@ class StageWorker:
             artifact_text=artifact_text,
             source_count=len(result.sources),
             event_key=f"stage-run:{run_id}:succeeded",
+            gemini=self.gemini,
         )
         _write_decision_gate_memo(
             self.settings,
@@ -1064,6 +1065,7 @@ def _track_stage(
     artifact_text: str | None = None,
     source_count: int = 0,
     event_key: str | None = None,
+    gemini: Any = None,
 ) -> None:
     """Best-effort product tracking. A tracker failure never fails the stage."""
     try:
@@ -1083,6 +1085,7 @@ def _track_stage(
         source_count=source_count,
         settings=settings,
         event_key=event_key,
+        gemini=gemini,
     )
 
 

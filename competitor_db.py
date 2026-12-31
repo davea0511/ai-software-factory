@@ -16,7 +16,7 @@ import re
 import sqlite3
 import statistics
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -145,7 +145,11 @@ CREATE TABLE IF NOT EXISTS features (
     prevalence_smaller_pct REAL,
     noteworthy INTEGER NOT NULL DEFAULT 0,
     commonality_class TEXT NOT NULL DEFAULT 'white_space',
-    trend_note TEXT NOT NULL DEFAULT ''
+    trend_note TEXT NOT NULL DEFAULT '',
+    trend TEXT NOT NULL DEFAULT '',
+    trend_evidence TEXT NOT NULL DEFAULT '',
+    trend_source TEXT NOT NULL DEFAULT '',
+    trend_checked_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS plan_features (
@@ -373,6 +377,10 @@ class PricingDatabase:
             "features": {
                 "noteworthy": "INTEGER NOT NULL DEFAULT 0",
                 "trend_note": "TEXT NOT NULL DEFAULT ''",
+                "trend": "TEXT NOT NULL DEFAULT ''",
+                "trend_evidence": "TEXT NOT NULL DEFAULT ''",
+                "trend_source": "TEXT NOT NULL DEFAULT ''",
+                "trend_checked_at": "TEXT NOT NULL DEFAULT ''",
             },
         }
         conn = self.connect()
@@ -781,30 +789,30 @@ class PricingDatabase:
                 f"Unclassified: {summary['unclassified_competitor_count']}."
             )
         ]
-        noteworthy = summary["noteworthy_features"]
-        threshold = noteworthy_threshold()
-        if noteworthy:
-            bits = []
-            for item in noteworthy:
-                bit = f"{item['name']} ({_pct(item['prevalence_pct'])})"
-                if item.get("trend_note"):
-                    bit += f" — {item['trend_note']}"
-                bits.append(bit)
-            lines.append(
-                f"Noteworthy features ({threshold:g}%+ of competitors): "
-                + ", ".join(bits)
-                + " — review whether to match, differentiate, or avoid."
-            )
-        else:
-            lines.append("No noteworthy features were computed for this scan.")
-        widespread = summary["widespread_features"]
+        ranked = sorted(
+            self.list_features(),
+            key=lambda row: (-(float(row["prevalence_pct"] or 0)), _text(row["name"]).casefold()),
+        )
+        widespread = [
+            row for row in ranked if _text(row["commonality_class"]) == "widespread"
+        ]
+        noteworthy = [
+            row
+            for row in ranked
+            if int(row["noteworthy"] or 0) == 1 and _text(row["commonality_class"]) != "widespread"
+        ]
         if widespread:
-            lines.append(
-                "Widespread features ("
-                f"{widespread_threshold():g}%+ of competitors): "
-                + ", ".join(widespread)
-                + " — review whether to match, differentiate, or avoid."
-            )
+            lines.append(f"Widespread ({widespread_threshold():g}%+):")
+            for row in widespread:
+                lines.append(f"{_text(row['name'])}: {_pct(row['prevalence_pct'])}")
+        if noteworthy:
+            lines.append(f"Noteworthy ({noteworthy_threshold():g}%+):")
+            for row in noteworthy:
+                lines.append(f"{_text(row['name'])}: {_pct(row['prevalence_pct'])}")
+        if not widespread and not noteworthy:
+            lines.append("No noteworthy features were computed for this scan.")
+        else:
+            lines.append("Review whether to match, differentiate, or avoid.")
         unmatched = summary["our_offer_unmatched_noteworthy"]
         if unmatched:
             lines.append(
@@ -813,6 +821,77 @@ class PricingDatabase:
                 + ". That is a review note, not a requirement to add them."
             )
         return lines
+
+    def save_feature_trend(
+        self,
+        feature_id: int,
+        *,
+        trend: str,
+        evidence: str,
+        source: str,
+        checked_at: str,
+    ) -> None:
+        conn = self.connect()
+        conn.execute(
+            """
+            UPDATE features SET
+                trend = ?, trend_evidence = ?, trend_source = ?, trend_checked_at = ?,
+                trend_note = ?
+            WHERE id = ?
+            """,
+            (trend, evidence, source, checked_at, evidence, feature_id),
+        )
+        conn.commit()
+
+    def cached_feature_trend(self, feature_key: str) -> dict[str, str] | None:
+        if not feature_key:
+            return None
+        row = self.connect().execute(
+            """
+            SELECT trend, trend_evidence, trend_source, trend_checked_at
+            FROM features
+            WHERE feature_key = ? AND trend_checked_at != ''
+            ORDER BY trend_checked_at DESC
+            LIMIT 1
+            """,
+            (feature_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        checked = _text(row["trend_checked_at"])
+        try:
+            when = datetime.strptime(checked, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+        if datetime.now(timezone.utc) - when > timedelta(days=30):
+            return None
+        trend = _text(row["trend"])
+        if trend not in {"Growing", "Stable", "Phasing out", "Unknown"}:
+            return None
+        return {
+            "trend": trend,
+            "trend_evidence": _text(row["trend_evidence"]),
+            "trend_source": _text(row["trend_source"]),
+            "trend_checked_at": checked,
+        }
+
+    def feature_source_urls(self, feature_id: int) -> list[str]:
+        rows = self.connect().execute(
+            """
+            SELECT DISTINCT c.source_url, c.website_url
+            FROM plan_features p
+            JOIN competitors c ON c.id = p.competitor_id
+            WHERE p.feature_id = ? AND p.owner = 'competitor' AND p.coverage IN ('full', 'partial')
+            """,
+            (feature_id,),
+        )
+        urls: list[str] = []
+        for row in rows:
+            for key in ("source_url", "website_url"):
+                url = _text(row[key])
+                if url and url not in urls:
+                    urls.append(url)
+        return urls
 
     def competitor_price_map(self, basis: str | None = None) -> dict[int, float]:
         """One comparable USD price per competitor for a single pricing basis."""
@@ -1117,58 +1196,124 @@ class PricingDatabase:
             lines.extend(["Featured competitors:", ""])
             lines.extend(_featured_blocks(snapshot.featured))
         lines.extend(self._feature_report_lines())
+        lines.extend(self._feature_matrix_lines())
         return "\n".join(lines).rstrip() + "\n"
 
     def _feature_report_lines(self) -> list[str]:
-        features = self.list_features()
-        lines = ["", "## Feature commonality", ""]
+        features = [
+            row
+            for row in self.list_features()
+            if int(row["noteworthy"] or 0) == 1 or _text(row["commonality_class"]) == "widespread"
+        ]
+        features.sort(key=lambda row: (-(float(row["prevalence_pct"] or 0)), _text(row["name"]).casefold()))
+        lines = ["", "## Noteworthy and widespread features", ""]
         if not features:
-            lines.append("No feature matrix was stored for this scan.")
+            lines.append("No noteworthy or widespread features were computed for this scan.")
             lines.append("")
             return lines
+        lines.append(
+            "These features are common enough to review. A common feature is not automatically required. "
+            "Review whether to match, differentiate, or avoid."
+        )
+        lines.append("")
         lines.extend(
             [
-                "| Feature | Prevalence | Large | Smaller | Class | Noteworthy |",
+                "| Feature | Description | Commonality % | Tier | Trend | Trend evidence |",
                 "| :--- | :--- | :--- | :--- | :--- | :--- |",
             ]
         )
         for row in features:
+            tier = "widespread" if _text(row["commonality_class"]) == "widespread" else "noteworthy"
+            trend = _text(row["trend"]) if "trend" in row.keys() else ""
+            evidence = _text(row["trend_evidence"]) if "trend_evidence" in row.keys() else ""
+            source = _text(row["trend_source"]) if "trend_source" in row.keys() else ""
+            if evidence and source:
+                evidence = f"{evidence} ({source})"
             lines.append(
-                "| {name} | {prev} | {large} | {small} | {klass} | {req} |".format(
+                "| {name} | {desc} | {prev} | {tier} | {trend} | {evidence} |".format(
                     name=_text(row["name"]) or _text(row["feature_key"]),
+                    desc=_text(row["description"]) or "Not recorded.",
                     prev=_pct(row["prevalence_pct"]),
-                    large=_pct(row["prevalence_large_pct"]),
-                    small=_pct(row["prevalence_smaller_pct"]),
-                    klass=_text(row["commonality_class"]) or "n/a",
-                    req="yes" if int((row["noteworthy"] if "noteworthy" in row.keys() else 0) or 0) else "no",
+                    tier=tier,
+                    trend=trend or "Unknown",
+                    evidence=evidence or "Not checked.",
                 )
-            )
-        summary = self.feature_summary()
-        lines.append("")
-        noteworthy = summary["noteworthy_features"]
-        if noteworthy:
-            bits = [f"{item['name']} ({_pct(item['prevalence_pct'])})" for item in noteworthy]
-            lines.append(
-                f"Noteworthy features ({noteworthy_threshold():g}%+ of competitors): "
-                + ", ".join(bits)
-                + " — review whether to match, differentiate, or avoid."
-            )
-        widespread = summary["widespread_features"]
-        if widespread:
-            lines.append(
-                f"Widespread features ({widespread_threshold():g}%+ of competitors): "
-                + ", ".join(widespread)
-                + " — review whether to match, differentiate, or avoid."
-            )
-        unmatched = summary["our_offer_unmatched_noteworthy"]
-        if unmatched:
-            lines.append(
-                "Our planned offer does not currently include: "
-                + ", ".join(unmatched)
-                + ". Review whether to match, differentiate, or avoid. This is not a requirement to add them."
             )
         lines.append("")
         return lines
+
+    def _feature_matrix_lines(self) -> list[str]:
+        features = list(self.list_features())
+        competitors = list(self.list_competitors())
+        lines = ["", "## Competitor feature matrix", ""]
+        if not features or not competitors:
+            lines.append("No competitor feature matrix was stored for this scan.")
+            lines.append("")
+            return lines
+        chosen = features
+        note = ""
+        if len(features) > 12:
+            chosen = [
+                row
+                for row in features
+                if int(row["noteworthy"] or 0) == 1 or _text(row["commonality_class"]) == "widespread"
+            ]
+            note = (
+                "The matrix shows noteworthy and widespread features only, "
+                "because the full feature list would be hard to read."
+            )
+        if not chosen:
+            lines.append("No noteworthy or widespread features were available for the matrix.")
+            lines.append("")
+            return lines
+        coverage = self._coverage_map()
+        header = "| Competitor | Tier | " + " | ".join(_text(row["name"]) for row in chosen) + " |"
+        rule = "| :--- | :--- | " + " | ".join(":---:" for _ in chosen) + " |"
+        lines.extend([header, rule])
+        tier_label = {"large_well_known": "large", "smaller": "small", "unclassified": "unclassified"}
+        for competitor in competitors:
+            cells = []
+            for feature in chosen:
+                mark = coverage.get((int(competitor["id"]), int(feature["id"])), "")
+                cells.append(mark)
+            tier = tier_label.get(_text(competitor["competitor_tier"]), "unclassified")
+            lines.append(
+                "| {name} | {tier} | {cells} |".format(
+                    name=_text(competitor["name"]),
+                    tier=tier,
+                    cells=" | ".join(cells),
+                )
+            )
+        percents = [_pct(row["prevalence_pct"]) for row in chosen]
+        lines.append("| Commonality % |  | " + " | ".join(percents) + " |")
+        lines.append("")
+        lines.append("`x` means the competitor offers the feature in full. `(x)` means partial coverage. A blank cell means the feature was not offered or was not assessed.")
+        if note:
+            lines.append(note)
+        lines.append("")
+        return lines
+
+    def _coverage_map(self) -> dict[tuple[int, int], str]:
+        found: dict[tuple[int, int], str] = {}
+        rows = self.connect().execute(
+            """
+            SELECT competitor_id, feature_id, coverage
+            FROM plan_features
+            WHERE scan_id = ? AND owner = 'competitor'
+            """,
+            (self.latest_scan_id(),),
+        )
+        for row in rows:
+            competitor_id = _optional_int(row["competitor_id"])
+            if competitor_id is None:
+                continue
+            key = (competitor_id, int(row["feature_id"]))
+            coverage = _text(row["coverage"])
+            if coverage == "full":
+                found[key] = "x"
+            elif coverage == "partial" and found.get(key) != "x":
+                found[key] = "(x)"
+        return found
 
     def _store_feature_matrix(
         self,

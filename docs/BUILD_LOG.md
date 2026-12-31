@@ -121,3 +121,9 @@ Pull request 9 was merged to main. Pull request 10 now targets main and adds sch
 Opened a follow-up after pull request 10 merged. A feature is noteworthy when 30 percent or more of assessed competitors offer it. The report asks David to review whether to match, differentiate, or avoid it. The 80 percent tier is called widespread, with the same review framing. The product database file is `data/competitor.db`. `product_tracker.py migrate` renames an existing `data/pricing.db` with git history kept.
 
 `python3 -m unittest discover -s tests -v`: 118 tests passed.
+
+## 2026-12-31 (MT) — Stage 02 feature trends and matrix
+
+Opened a follow-up after pull request 12 merged. The Stage 02 card lists widespread and noteworthy features with commonality percent. The product report adds a trend table and a competitor-by-feature matrix. Trend lookup uses Wayback snapshots and the selected Gemini model. Google Trends via pytrends did not run reliably here, so that signal is skipped when the library fails. Schema version is 1.4.0.
+
+`python3 -m unittest discover -s tests -v`: 120 tests passed.

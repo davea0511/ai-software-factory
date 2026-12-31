@@ -23,7 +23,7 @@ Deferred work, including backup encryption and the Telegram placeholder guards i
 Redeploy from this repo after a code change (leave the unit stopped if a secret still starts with `CHANGE_ME`):
 
 ```bash
-install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py stage_executor.py backfill_artifact.py product_tracker.py competitor_db.py pricing_db.py decision_gate.py /srv/factory/
+install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py stage_executor.py backfill_artifact.py product_tracker.py competitor_db.py pricing_db.py feature_trends.py decision_gate.py /srv/factory/
 mkdir -p /srv/factory/schema /srv/factory/repos
 install -o hermes -g hermes -m 0644 schema/PRODUCT_STATE_SCHEMA.yaml /srv/factory/schema/PRODUCT_STATE_SCHEMA.yaml
 chown hermes:hermes /srv/factory/schema /srv/factory/repos
@@ -64,6 +64,10 @@ systemctl enable --now factory-runner.service
 | `COMPETITOR_SMALL_CAP` | Optional. Default `20`. Maximum smaller competitors kept in a Stage 02 scan. |
 | `FEATURE_NOTEWORTHY_THRESHOLD_PCT` | Optional. Default `30`. A feature is noteworthy when prevalence is at or above this percent. `FEATURE_REQUISITE_THRESHOLD_PCT` is still read if the new name is unset. |
 | `FEATURE_WIDESPREAD_THRESHOLD_PCT` | Optional. Default `80`. Prevalence at or above this percent is widespread. `FEATURE_TABLE_STAKES_THRESHOLD_PCT` is still read if the new name is unset. |
+| `FEATURE_TREND_LOOKUP` | Optional. Default `true`. When `true`, Stage 02 checks feature trends with a time budget. Set `false` to skip the lookups. |
+| `FEATURE_TREND_MAX_LOOKUPS` | Optional. Default `12`. Maximum Wayback lookups in one Stage 02 trend pass. |
+| `FEATURE_TREND_TIMEOUT_SEC` | Optional. Default `8`. Timeout for one trend network call. |
+| `FEATURE_TREND_BUDGET_SEC` | Optional. Default `45`. Total time budget for one trend pass. |
 | `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Code default `127.0.0.1` and `8001`. On `thetick`, `.env` sets `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. The csf rule is `tcp|in|d=8001|s=172.18.0.0/16` (Docker bridge only). |
 
 Webhook results: missing signature or unusable secret -> **401**; signature present but wrong -> **403**; verified event -> **202** (duplicates and `hermes-bot` included). `GET /healthz` returns `{"status":"ok","service":"factory_runner"}`.
