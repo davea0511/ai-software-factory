@@ -442,17 +442,25 @@ class ProductTracker:
             encoding="utf-8",
         )
 
-    def append_activity(self, action: str, detail: str = "") -> None:
-        """Append one timestamped line. The same action and detail is not written twice."""
+    def append_activity(self, action: str, detail: str = "", *, event_key: str | None = None) -> None:
+        """Append one timestamped line.
+
+        Events without a key are always written, so a later rerun with the same
+        summary is kept. When an event key is present, skip only if that exact
+        key was already logged.
+        """
         stamp = utc_now()
         payload = action.strip()
         if detail.strip():
             payload += f" | {detail.strip()}"
+        key = (event_key or "").strip()
+        if key:
+            payload += f" | key={key}"
         line = f"- {stamp} | {payload}"
         if not self.activity_path.is_file():
             self.activity_path.write_text("# Activity log\n\n", encoding="utf-8")
         existing = self.activity_path.read_text(encoding="utf-8")
-        if _activity_already_logged(existing, payload):
+        if key and _activity_key_logged(existing, key):
             return
         with self.activity_path.open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")
@@ -536,6 +544,7 @@ class ProductTracker:
         source_count: int = 0,
         artifact_text: str | None = None,
         track: str | None = None,
+        event_key: str | None = None,
     ) -> dict[str, Any]:
         if status not in STAGE_STATUS_VALUES:
             raise ProductTrackerError(f"unknown stage status: {status}")
@@ -567,8 +576,8 @@ class ProductTracker:
         elif status == "succeeded":
             state["blocked_on"] = None
         if artifact_text and stage == "02. Market & Competitor Wide Scan":
-            self.ingest_stage_pricing(artifact_text)
-        self.append_activity("stage", f"{stage} {status}")
+            self.ingest_stage_pricing(artifact_text, event_key=event_key)
+        self.append_activity("stage", f"{stage} {status}", event_key=event_key)
         return self.commit_and_sync(f"product: {stage} {status}", state)
 
     def record_decision(
@@ -609,7 +618,7 @@ class ProductTracker:
         path.write_text(text, encoding="utf-8")
         return f"docs/discovery/{filename}"
 
-    def ingest_stage_pricing(self, artifact_text: str) -> dict[str, int] | None:
+    def ingest_stage_pricing(self, artifact_text: str, *, event_key: str | None = None) -> dict[str, int] | None:
         payload = parse_pricing_data_block(artifact_text)
         if payload is None:
             return None
@@ -624,9 +633,11 @@ class ProductTracker:
             db.close()
         report_path = self.repo / "docs" / "discovery" / "02-competitive-pricing.md"
         report_path.write_text(report, encoding="utf-8")
+        pricing_key = f"pricing:{event_key}" if event_key else None
         self.append_activity(
             "pricing",
             f"ingested {counts['competitors']} competitors and {counts['scenarios']} scenarios",
+            event_key=pricing_key,
         )
         return counts
 
@@ -813,6 +824,7 @@ def maybe_track_stage_event(
     artifact_text: str | None = None,
     source_count: int = 0,
     settings: Any = None,
+    event_key: str | None = None,
 ) -> None:
     """Record a stage start, success, or failure. Never raises to the caller."""
     try:
@@ -834,6 +846,7 @@ def maybe_track_stage_event(
             source_count=source_count,
             artifact_text=artifact_text,
             track=track,
+            event_key=event_key,
         )
     except Exception:
         logger.exception("product tracker stage update failed for task %s %s", task_id, stage)
@@ -1082,22 +1095,17 @@ def _parse_env_line(line: str) -> tuple[str, str] | None:
     return key, value
 
 
-def _activity_already_logged(existing: str, payload: str) -> bool:
-    wanted = payload.strip()
-    if not wanted:
+def _activity_key_logged(existing: str, event_key: str) -> bool:
+    marker = f"key={event_key.strip()}"
+    if marker == "key=":
         return False
-    last_payload = ""
     for raw in existing.splitlines():
         line = raw.strip()
-        if not line.startswith("- "):
-            continue
-        parts = [part.strip() for part in line[2:].split("|")]
-        if len(parts) < 2:
-            continue
-        last_payload = " | ".join(parts[1:])
-        if last_payload == wanted:
+        if line.startswith("- ") and line.endswith(marker):
             return True
-    return last_payload == wanted
+        if f" | {marker}" in line:
+            return True
+    return False
 
 
 def _env_flag(name: str, *, default: bool) -> bool:

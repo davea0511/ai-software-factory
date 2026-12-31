@@ -310,14 +310,44 @@ class TrackerBugfixTests(unittest.TestCase):
             backfill_product(slug="tool-library", artifacts_dir=artifacts, identifier="IDEA-0011", repos_dir=tmp, git_sync=False)
             self.assertEqual(len(git_subjects(path)), before + 2)
 
-    def test_activity_log_does_not_append_the_same_pricing_event_twice(self) -> None:
+    def test_repeated_stage_reruns_are_both_logged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = init_product(slug="tool-library", name="Neighborhood tool library", repos_dir=tmp, git_sync=False)
             tracker = ProductTracker(path, git_sync=False)
-            tracker.ingest_stage_pricing(PRICING_WRITEUP)
-            tracker.ingest_stage_pricing(PRICING_WRITEUP)
+            tracker.record_stage(
+                "02. Market & Competitor Wide Scan",
+                "succeeded",
+                summary="Scan complete.",
+                artifact_text=PRICING_WRITEUP,
+                track="A",
+                event_key="stage-run:11:succeeded",
+            )
+            tracker.record_stage(
+                "02. Market & Competitor Wide Scan",
+                "succeeded",
+                summary="Scan complete.",
+                artifact_text=PRICING_WRITEUP,
+                track="A",
+                event_key="stage-run:12:succeeded",
+            )
             log = (path / "ACTIVITY_LOG.md").read_text(encoding="utf-8")
+            self.assertEqual(log.count("02. Market & Competitor Wide Scan succeeded"), 2)
+            self.assertEqual(log.count("ingested 1 competitors and 1 scenarios"), 2)
+
+    def test_retried_identical_event_key_is_logged_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = init_product(slug="tool-library", name="Neighborhood tool library", repos_dir=tmp, git_sync=False)
+            tracker = ProductTracker(path, git_sync=False)
+            tracker.append_activity("stage", "02. Market & Competitor Wide Scan succeeded", event_key="stage-run:11:succeeded")
+            tracker.append_activity("stage", "02. Market & Competitor Wide Scan succeeded", event_key="stage-run:11:succeeded")
+            tracker.ingest_stage_pricing(PRICING_WRITEUP, event_key="stage-run:11:succeeded")
+            tracker.ingest_stage_pricing(PRICING_WRITEUP, event_key="stage-run:11:succeeded")
+            tracker.append_activity("note", "no key")
+            tracker.append_activity("note", "no key")
+            log = (path / "ACTIVITY_LOG.md").read_text(encoding="utf-8")
+            self.assertEqual(log.count("key=stage-run:11:succeeded"), 1)
             self.assertEqual(log.count("ingested 1 competitors and 1 scenarios"), 1)
+            self.assertEqual(log.count("| note | no key"), 2)
 
 
 if __name__ == "__main__":

@@ -793,7 +793,7 @@ class StageWorker:
         if not self.gemini.configured:
             self._fail(run_id, job, "GEMINI_API_KEY is missing or still CHANGE_ME")
             return
-        _track_stage(self.settings, job, "running")
+        _track_stage(self.settings, job, "running", event_key=f"stage-run:{run_id}:running")
         use_search = web_search_enabled_for(job.stage, self.settings)
         prompt = build_prompt(job, prior, web_search=use_search)
         result = self.gemini.generate(prompt, web_search=use_search)
@@ -821,6 +821,7 @@ class StageWorker:
             summary=summary,
             artifact_text=artifact_text,
             source_count=len(result.sources),
+            event_key=f"stage-run:{run_id}:succeeded",
         )
         notes = publish_stage_writeup(
             self.vikunja,
@@ -865,7 +866,7 @@ class StageWorker:
                 error=error,
                 telegram_sent=telegram.sent,
             )
-        _track_stage(self.settings, job, "failed", summary=error)
+        _track_stage(self.settings, job, "failed", summary=error, event_key=f"stage-run:{run_id}:failed")
         logger.warning("stage failed task=%s stage=%s error=%s", job.task_id, job.stage, error)
 
     def _notify_success(
@@ -973,6 +974,7 @@ def _track_stage(
     summary: str = "",
     artifact_text: str | None = None,
     source_count: int = 0,
+    event_key: str | None = None,
 ) -> None:
     """Best-effort product tracking. A tracker failure never fails the stage."""
     try:
@@ -991,6 +993,7 @@ def _track_stage(
         artifact_text=artifact_text,
         source_count=source_count,
         settings=settings,
+        event_key=event_key,
     )
 
 
