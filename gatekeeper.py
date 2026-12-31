@@ -160,6 +160,9 @@ class Settings:
     gemini_web_search_max_output_tokens: int = 32768
     artifacts_dir: str = ""
     artifacts_public_url: str = ""
+    product_repos_dir: str = ""
+    product_git_sync: bool = False
+    product_repo_map: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -200,6 +203,13 @@ class Settings:
             ),
             artifacts_dir=os.environ.get("ARTIFACTS_DIR", "").strip(),
             artifacts_public_url=_artifacts_public_url_from_env(),
+            product_repos_dir=_optional_env("PRODUCT_REPOS_DIR"),
+            product_git_sync=_parse_gemini_flag(
+                "PRODUCT_GIT_SYNC",
+                os.environ.get("PRODUCT_GIT_SYNC", ""),
+                default=False,
+            ),
+            product_repo_map=_optional_env("PRODUCT_REPO_MAP"),
         )
 
 
@@ -890,6 +900,15 @@ class Gatekeeper:
             raise GatekeeperError("state change was not prepared")
         self.commit_project_state(self._pending_state, commit_message)
         self.store.upsert_task(task_id, **remembered)
+        if not blocked:
+            self._track_card_move(
+                task_id=task_id,
+                identifier=label,
+                title=title or "",
+                track=track,
+                stage=stage,
+                project_id=project_id,
+            )
         return GateResult(
             action=action,
             committed=True,
@@ -1030,6 +1049,32 @@ class Gatekeeper:
     def _notify(self, text: str) -> SendResult:
         return self.telegram.send(text)
 
+    def _track_card_move(
+        self,
+        *,
+        task_id: int,
+        identifier: str,
+        title: str,
+        track: str,
+        stage: str,
+        project_id: int | None,
+    ) -> None:
+        """Best-effort product repo update. A tracker failure never fails the webhook."""
+        try:
+            from product_tracker import maybe_track_card_move
+        except Exception:
+            logger.exception("product tracker could not be imported")
+            return
+        maybe_track_card_move(
+            task_id=task_id,
+            identifier=identifier,
+            title=title,
+            track=track,
+            stage=stage,
+            project_id=project_id,
+            settings=self.settings,
+        )
+
     def _state_path(self) -> Path:
         return Path(self.settings.repo_root) / "PROJECT_STATE.yaml"
 
@@ -1130,6 +1175,13 @@ def _env_or_default(name: str, default: str) -> str:
     value = os.environ.get(name, "").strip()
     if is_placeholder(value):
         return default
+    return value
+
+
+def _optional_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if is_placeholder(value):
+        return ""
     return value
 
 

@@ -89,7 +89,15 @@ STAGE_BRIEFS: dict[str, str] = {
     "02. Market & Competitor Wide Scan": (
         "Scan the market and competitors. Name the category, real current competitors "
         "and substitutes, public pricing when it is available, and the gaps a new "
-        "entrant could occupy. Separate evidence from guesses."
+        "entrant could occupy. Separate evidence from guesses. "
+        "Collect structured competitor pricing and write a competitive pricing analysis "
+        "with N, low, high, mean, and median. Split the analysis by product-type or "
+        "market-segment group when those groups have a tighter price spread than the "
+        "combined pool. Show actual numbers for up to 5 featured competitors: the 3 "
+        "largest companies, the highest-priced competitor, and the lowest-priced "
+        "competitor. For each featured competitor include the company name, an executive "
+        "summary of the company, the product, the value proposition, estimated market "
+        "cap, and the target customer."
     ),
     "03. ICP & Pain-Point Validation": (
         "Define the ideal customer profile and the painful jobs-to-be-done. "
@@ -248,6 +256,8 @@ def build_prompt(job: StageJob, prior: list[dict[str, str]], *, web_search: bool
             snippet = (item.get("summary") or item.get("output") or "").strip()
             lines.append(f"- {item.get('stage')}: {snippet[:500]}")
     lines.extend(["", "Stage assignment:", brief])
+    if job.stage == "02. Market & Competitor Wide Scan":
+        lines.extend(_stage_02_pricing_instructions())
     if web_search:
         lines.extend(
             [
@@ -780,6 +790,7 @@ class StageWorker:
         if not self.gemini.configured:
             self._fail(run_id, job, "GEMINI_API_KEY is missing or still CHANGE_ME")
             return
+        _track_stage(self.settings, job, "running")
         use_search = web_search_enabled_for(job.stage, self.settings)
         prompt = build_prompt(job, prior, web_search=use_search)
         result = self.gemini.generate(prompt, web_search=use_search)
@@ -800,6 +811,14 @@ class StageWorker:
                 output=result.text,
                 telegram_sent=False,
             )
+        _track_stage(
+            self.settings,
+            job,
+            "succeeded",
+            summary=summary,
+            artifact_text=artifact_text,
+            source_count=len(result.sources),
+        )
         notes = publish_stage_writeup(
             self.vikunja,
             task_id=job.task_id,
@@ -843,6 +862,7 @@ class StageWorker:
                 error=error,
                 telegram_sent=telegram.sent,
             )
+        _track_stage(self.settings, job, "failed", summary=error)
         logger.warning("stage failed task=%s stage=%s error=%s", job.task_id, job.stage, error)
 
     def _notify_success(
@@ -889,6 +909,80 @@ def job_from_task(task: dict, track: str, stage: str) -> StageJob | None:
         description=description,
         track=track,
         stage=stage,
+    )
+
+
+def _stage_02_pricing_instructions() -> list[str]:
+    return [
+        "",
+        "Competitive pricing analysis requirements:",
+        "- Report the total quantity of competitors analyzed as N.",
+        "- Quantify the price distribution with low, high, mean, and median.",
+        "- If competitors split into product-type or market-segment groups whose prices are tighter than the combined pool, show the same stats for each group.",
+        "- Show actual numbers for up to 5 featured competitors: the 3 largest companies, the highest-priced competitor, and the lowest-priced competitor. Deduplicate if one company is both large and high or low priced.",
+        "- For each featured competitor include the company name, an executive summary of the company, the product, the value proposition, estimated market cap, and the target customer.",
+        "- After the write-up, add an optional fenced JSON block named pricing_data so the factory can store every scraped competitor in pricing.db.",
+        "- Use this fence exactly:",
+        "```json pricing_data",
+        "{",
+        '  "competitors": [',
+        "    {",
+        '      "name": "Example Co",',
+        '      "website_url": "https://example.test",',
+        '      "segment_group": "product-type or market segment",',
+        '      "executive_summary": "Short company summary.",',
+        '      "product_summary": "Short product summary.",',
+        '      "value_proposition": "Why customers buy it.",',
+        '      "estimated_market_cap": "Unknown or a USD estimate",',
+        '      "target_customer": "Who they sell to",',
+        '      "size_rank": 1,',
+        '      "is_top_3_largest": true,',
+        '      "source_url": "https://example.test/pricing",',
+        '      "pricing_scenarios": [',
+        "        {",
+        '          "scenario_type": "recurring",',
+        '          "label": "Pro",',
+        '          "normalized_amount_usd": 29,',
+        '          "billing_interval": "month",',
+        '          "currency": "USD",',
+        '          "scenario": {"label": "Pro", "amount": 29, "currency": "USD", "billing_interval": "month", "setup_fee": 0, "minimum_term_months": 0, "features": []}',
+        "        }",
+        "      ]",
+        "    }",
+        "  ]",
+        "}",
+        "```",
+        "- scenario_type must be one of: one_time, recurring, tiered, usage_based, hybrid, freemium_or_trial, custom_quote.",
+        "- If you cannot collect structured pricing, omit the pricing_data block. Do not invent a fake JSON block.",
+    ]
+
+
+def _track_stage(
+    settings: Settings,
+    job: StageJob,
+    status: str,
+    *,
+    summary: str = "",
+    artifact_text: str | None = None,
+    source_count: int = 0,
+) -> None:
+    """Best-effort product tracking. A tracker failure never fails the stage."""
+    try:
+        from product_tracker import maybe_track_stage_event
+    except Exception:
+        logger.exception("product tracker could not be imported")
+        return
+    maybe_track_stage_event(
+        task_id=job.task_id,
+        identifier=job.identifier,
+        title=job.title,
+        track=job.track,
+        stage=job.stage,
+        status=status,
+        summary=summary,
+        artifact_text=artifact_text,
+        source_count=source_count,
+        settings=settings,
     )
 
 

@@ -1,0 +1,790 @@
+# Canonical factory product-state schema.
+# JSON Schema draft-07, also usable as an OpenAPI components document.
+# Product PROJECT_STATE.yaml files, pricing scenario arrays, and pricing.db
+# tables are all described here. Keep this file as the source of truth.
+
+$schema: "http://json-schema.org/draft-07/schema#"
+$id: "https://leanative.local/schema/PRODUCT_STATE_SCHEMA.yaml"
+title: Factory Product State Schema
+description: >
+  Canonical fields for a per-product PROJECT_STATE.yaml, the seven commerce
+  pricing scenario arrays, and the per-product SQLite pricing.db tables.
+  This is the foundation for a future factory API.
+
+definitions:
+  utcTimestamp:
+    type: string
+    description: UTC timestamp in ISO-8601 form, for example 2026-12-31T00:00:00Z.
+    pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+
+  productStatus:
+    type: string
+    description: Where the product sits in its life cycle.
+    enum: [discovery, gate_review, building, launched, paused, killed]
+
+  trackId:
+    type: string
+    description: Track A is discovery. Track B is delivery.
+    enum: [A, B]
+
+  stageStatus:
+    type: string
+    description: Result of the latest run of one pipeline stage.
+    enum: [not_started, running, succeeded, failed, skipped]
+
+  scenarioType:
+    type: string
+    description: One of the seven commerce pricing models used by the factory.
+    enum:
+      - one_time
+      - recurring
+      - tiered
+      - usage_based
+      - hybrid
+      - freemium_or_trial
+      - custom_quote
+
+  billingInterval:
+    type: string
+    description: How often a recurring charge repeats. Based on Stripe Price recurring.interval.
+    enum: [day, week, month, year]
+
+  currencyCode:
+    type: string
+    description: ISO 4217 currency code, for example USD.
+    minLength: 3
+    maxLength: 3
+
+  featureList:
+    type: array
+    description: Short feature names included in this offer.
+    items:
+      type: string
+
+  stageProgress:
+    type: object
+    description: Uniform progress record for one Track A or Track B stage.
+    additionalProperties: false
+    required: [status, run_count, last_run_at, artifact_path, source_count, summary]
+    properties:
+      status:
+        $ref: "#/definitions/stageStatus"
+      run_count:
+        type: integer
+        minimum: 0
+        description: How many times this stage has been started.
+      last_run_at:
+        type: [string, "null"]
+        description: UTC timestamp of the latest run, or null if the stage has not run.
+      artifact_path:
+        type: [string, "null"]
+        description: Path of the latest write-up, usually under docs/discovery/.
+      source_count:
+        type: integer
+        minimum: 0
+        description: How many live web sources were attached to the latest run.
+      summary:
+        type: string
+        description: One-sentence result of the latest run.
+
+  customMetric:
+    type: object
+    description: One extra number recorded during a stage.
+    additionalProperties: false
+    required: [name, value, unit, stage, recorded_at, source]
+    properties:
+      name:
+        type: string
+        description: Metric name, for example waitlist_signups.
+      value:
+        type: [number, string]
+        description: Recorded value. Numbers are preferred.
+      unit:
+        type: string
+        description: Unit of the value, for example usd, pct, or count.
+      stage:
+        type: string
+        description: Stage title or code that recorded the metric.
+      recorded_at:
+        $ref: "#/definitions/utcTimestamp"
+      source:
+        type: string
+        description: Where the number came from, for example a stage write-up or interview.
+
+  metrics:
+    type: object
+    description: Quantifiable product numbers used at gates and in later stages.
+    additionalProperties: false
+    required:
+      - target_icp_revenue_min_usd
+      - target_icp_revenue_max_usd
+      - estimated_gross_margin_pct
+      - validation_interviews_target
+      - validation_interviews_completed
+      - target_conversion_rate_pct
+      - custom_metrics
+    properties:
+      target_icp_revenue_min_usd:
+        type: [number, "null"]
+        description: Lower bound of yearly revenue for the target customer, in USD.
+      target_icp_revenue_max_usd:
+        type: [number, "null"]
+        description: Upper bound of yearly revenue for the target customer, in USD.
+      estimated_gross_margin_pct:
+        type: object
+        description: Gross-margin estimate as a small object so low, base, and high can be stored together.
+        additionalProperties: false
+        properties:
+          low:
+            type: [number, "null"]
+            description: Conservative gross margin percent.
+          base:
+            type: [number, "null"]
+            description: Expected gross margin percent.
+          high:
+            type: [number, "null"]
+            description: Optimistic gross margin percent.
+          notes:
+            type: string
+            description: Short note about how the margin was estimated.
+      validation_interviews_target:
+        type: integer
+        minimum: 0
+        description: How many customer interviews the product still plans to complete.
+      validation_interviews_completed:
+        type: integer
+        minimum: 0
+        description: How many customer interviews are already done.
+      target_conversion_rate_pct:
+        type: [number, "null"]
+        description: Target conversion rate as a percent, for example 3.5 means 3.5%.
+      custom_metrics:
+        type: array
+        description: Extra metrics that do not have a dedicated field.
+        items:
+          $ref: "#/definitions/customMetric"
+
+  oneTimeScenario:
+    type: object
+    description: A single purchase price. Matches Schema.org Offer plus a one-time UnitPriceSpecification.
+    additionalProperties: false
+    required: [label, amount, currency, unit, scope_summary, credit_or_refund_terms, features]
+    properties:
+      label:
+        type: string
+        description: Human name of this offer, for example Starter kit.
+      amount:
+        type: number
+        minimum: 0
+        description: Price charged once.
+      currency:
+        $ref: "#/definitions/currencyCode"
+      unit:
+        type: string
+        description: What the buyer receives, for example license, seat, or project.
+      scope_summary:
+        type: string
+        description: What is included in the one-time purchase.
+      credit_or_refund_terms:
+        type: string
+        description: Refund, credit, or warranty terms.
+      features:
+        $ref: "#/definitions/featureList"
+
+  recurringScenario:
+    type: object
+    description: A subscription price. Matches Stripe Price recurring and Schema.org UnitPriceSpecification with billingDuration.
+    additionalProperties: false
+    required: [label, amount, currency, billing_interval, setup_fee, minimum_term_months, features]
+    properties:
+      label:
+        type: string
+        description: Human name of this plan, for example Pro monthly.
+      amount:
+        type: number
+        minimum: 0
+        description: Recurring charge for one billing interval.
+      currency:
+        $ref: "#/definitions/currencyCode"
+      billing_interval:
+        $ref: "#/definitions/billingInterval"
+      setup_fee:
+        type: number
+        minimum: 0
+        description: One-time setup fee charged at the start. Use 0 when there is none.
+      minimum_term_months:
+        type: integer
+        minimum: 0
+        description: Minimum commitment in months. Use 0 for month-to-month.
+      features:
+        $ref: "#/definitions/featureList"
+
+  tierRow:
+    type: object
+    description: One quantity band inside a tiered price. Matches Stripe Price tiers.
+    additionalProperties: false
+    required: [tier_name, min_qty, max_qty, flat_amount, unit_amount, unit, features]
+    properties:
+      tier_name:
+        type: string
+        description: Name of this band, for example 1-10 seats.
+      min_qty:
+        type: number
+        minimum: 0
+        description: Lowest quantity included in this band.
+      max_qty:
+        type: [number, "null"]
+        description: Highest quantity in this band. Null means no upper limit.
+      flat_amount:
+        type: number
+        minimum: 0
+        description: Flat fee for this band, if any.
+      unit_amount:
+        type: number
+        minimum: 0
+        description: Price per unit inside this band.
+      unit:
+        type: string
+        description: Unit being counted, for example seat or GB.
+      features:
+        $ref: "#/definitions/featureList"
+
+  tieredScenario:
+    type: object
+    description: Volume or graduated pricing with nested tiers.
+    additionalProperties: false
+    required: [label, billing_model, billing_interval, currency, tiers]
+    properties:
+      label:
+        type: string
+        description: Human name of this tiered offer.
+      billing_model:
+        type: string
+        description: volume charges every unit at the matching band. graduated charges each band separately.
+        enum: [volume, graduated]
+      billing_interval:
+        type: [string, "null"]
+        description: Recurring interval, or null for a one-time tiered price.
+        enum: [day, week, month, year, null]
+      currency:
+        $ref: "#/definitions/currencyCode"
+      tiers:
+        type: array
+        minItems: 1
+        description: Quantity bands, from smallest to largest.
+        items:
+          $ref: "#/definitions/tierRow"
+
+  usageBasedScenario:
+    type: object
+    description: Metered pricing. Matches Stripe metered Price and Schema.org UnitPriceSpecification.
+    additionalProperties: false
+    required:
+      - label
+      - unit_name
+      - rate_per_unit
+      - currency
+      - included_units
+      - base_fee
+      - overage_rate
+      - cap_amount
+    properties:
+      label:
+        type: string
+        description: Human name of this metered offer.
+      unit_name:
+        type: string
+        description: What is counted, for example API call, GB, or hour.
+      rate_per_unit:
+        type: number
+        minimum: 0
+        description: Standard price for one unit.
+      currency:
+        $ref: "#/definitions/currencyCode"
+      included_units:
+        type: number
+        minimum: 0
+        description: Units included before overage starts.
+      base_fee:
+        type: number
+        minimum: 0
+        description: Recurring or platform fee charged even at zero usage.
+      overage_rate:
+        type: number
+        minimum: 0
+        description: Price per unit after included_units are used.
+      cap_amount:
+        type: [number, "null"]
+        description: Optional spend cap. Null means no cap.
+
+  hybridScenario:
+    type: object
+    description: Mix of an upfront fee, a recurring fee, and optional usage.
+    additionalProperties: false
+    required:
+      - label
+      - upfront_amount
+      - recurring_amount
+      - billing_interval
+      - usage_unit
+      - usage_rate
+      - currency
+      - features
+    properties:
+      label:
+        type: string
+        description: Human name of this hybrid offer.
+      upfront_amount:
+        type: number
+        minimum: 0
+        description: Amount charged at the start.
+      recurring_amount:
+        type: number
+        minimum: 0
+        description: Amount charged each billing interval.
+      billing_interval:
+        $ref: "#/definitions/billingInterval"
+      usage_unit:
+        type: string
+        description: Metered unit, or an empty string when usage is not billed.
+      usage_rate:
+        type: number
+        minimum: 0
+        description: Price per usage unit. Use 0 when usage is not billed.
+      currency:
+        $ref: "#/definitions/currencyCode"
+      features:
+        $ref: "#/definitions/featureList"
+
+  freemiumOrTrialScenario:
+    type: object
+    description: Free plan or time-limited trial that later converts to a paid price.
+    additionalProperties: false
+    required: [label, trial_days, free_limits, converts_to_amount, billing_interval, currency]
+    properties:
+      label:
+        type: string
+        description: Human name of the free plan or trial.
+      trial_days:
+        type: integer
+        minimum: 0
+        description: Length of a trial in days. Use 0 for a lasting free plan.
+      free_limits:
+        type: string
+        description: What the free plan or trial allows, for example 3 projects or 100 API calls.
+      converts_to_amount:
+        type: number
+        minimum: 0
+        description: Paid amount the customer moves to after the trial or upgrade.
+      billing_interval:
+        $ref: "#/definitions/billingInterval"
+      currency:
+        $ref: "#/definitions/currencyCode"
+
+  customQuoteScenario:
+    type: object
+    description: Sales-led price that is not published as a fixed amount.
+    additionalProperties: false
+    required: [label, starting_at, currency, pricing_drivers, notes]
+    properties:
+      label:
+        type: string
+        description: Human name of this quote offer, for example Enterprise.
+      starting_at:
+        type: [number, "null"]
+        description: Public starting price, or null when no number is published.
+      currency:
+        $ref: "#/definitions/currencyCode"
+      pricing_drivers:
+        type: array
+        description: Factors that change the quote, for example seats, SLA, or integrations.
+        items:
+          type: string
+      notes:
+        type: string
+        description: Extra context about how the quote is sold.
+
+  pricingScenarios:
+    type: object
+    description: >
+      Distinct arrays for each common commerce pricing model. A product may
+      use more than one array. Empty arrays are allowed.
+    additionalProperties: false
+    required:
+      - one_time
+      - recurring
+      - tiered
+      - usage_based
+      - hybrid
+      - freemium_or_trial
+      - custom_quote
+    properties:
+      one_time:
+        type: array
+        items:
+          $ref: "#/definitions/oneTimeScenario"
+      recurring:
+        type: array
+        items:
+          $ref: "#/definitions/recurringScenario"
+      tiered:
+        type: array
+        items:
+          $ref: "#/definitions/tieredScenario"
+      usage_based:
+        type: array
+        items:
+          $ref: "#/definitions/usageBasedScenario"
+      hybrid:
+        type: array
+        items:
+          $ref: "#/definitions/hybridScenario"
+      freemium_or_trial:
+        type: array
+        items:
+          $ref: "#/definitions/freemiumOrTrialScenario"
+      custom_quote:
+        type: array
+        items:
+          $ref: "#/definitions/customQuoteScenario"
+
+  decision:
+    type: object
+    description: One saved decision or gate outcome, including any number that changed.
+    additionalProperties: false
+    required:
+      - decision_id
+      - date
+      - stage
+      - is_gate
+      - topic
+      - choice
+      - rationale
+      - decided_by
+      - quantifiable_impact
+    properties:
+      decision_id:
+        type: string
+        description: Stable id, for example dec-0001.
+      date:
+        $ref: "#/definitions/utcTimestamp"
+      stage:
+        type: string
+        description: Stage title or code where the decision was made.
+      is_gate:
+        type: boolean
+        description: True when this decision was made at a human gate.
+      topic:
+        type: string
+        description: Short name of the decision.
+      choice:
+        type: string
+        description: What was chosen.
+      rationale:
+        type: string
+        description: Why that choice was made.
+      decided_by:
+        type: string
+        description: Person or role that made the decision.
+      quantifiable_impact:
+        type: string
+        description: Number or measurable effect of the decision, or an empty string.
+
+  openQuestion:
+    type: object
+    description: One unresolved or resolved question from a stage.
+    additionalProperties: false
+    required: [id, stage, question, status, resolved_decision_id]
+    properties:
+      id:
+        type: string
+        description: Stable question id, for example q-0001.
+      stage:
+        type: string
+        description: Stage that raised the question.
+      question:
+        type: string
+        description: The question text.
+      status:
+        type: string
+        enum: [open, resolved, dropped]
+        description: Whether the question is still open.
+      resolved_decision_id:
+        type: [string, "null"]
+        description: decision_id that closed the question, or null while it is open.
+
+  syncMetadata:
+    type: object
+    description: Git sync bookkeeping for the product working copy.
+    additionalProperties: false
+    required: [last_synced_at, last_commit_sha, pending_push]
+    properties:
+      last_synced_at:
+        type: [string, "null"]
+        description: UTC timestamp of the last successful GitHub push, or null.
+      last_commit_sha:
+        type: [string, "null"]
+        description: SHA of the latest local commit, or null before the first commit.
+      pending_push:
+        type: boolean
+        description: True when a local commit still needs to be pushed to GitHub.
+
+  productState:
+    type: object
+    description: Required sections of every product PROJECT_STATE.yaml.
+    additionalProperties: true
+    required:
+      - schema_version
+      - product_id
+      - slug
+      - name
+      - owner
+      - created_at
+      - updated_at
+      - status
+      - current_track
+      - current_stage
+      - next_gate
+      - blocked_on
+      - github_repo
+      - vikunja_project_id
+      - vikunja_task_id
+      - vikunja_card_url
+      - google_drive_folder_id
+      - prd_path
+      - prd_version
+      - stages
+      - metrics
+      - pricing_scenarios
+      - decisions
+      - open_questions
+      - sync
+    properties:
+      schema_version:
+        type: string
+        description: Version of this schema that the file follows.
+      product_id:
+        type: string
+        description: Stable product id, usually the Vikunja identifier.
+      slug:
+        type: string
+        description: Filesystem-safe product slug used as the repo folder name.
+      name:
+        type: string
+        description: Human product name.
+      owner:
+        type: string
+        description: Person or role that owns the product.
+      created_at:
+        $ref: "#/definitions/utcTimestamp"
+      updated_at:
+        $ref: "#/definitions/utcTimestamp"
+      status:
+        $ref: "#/definitions/productStatus"
+      current_track:
+        $ref: "#/definitions/trackId"
+      current_stage:
+        type: string
+        description: Current Track A or Track B stage title.
+      next_gate:
+        type: [string, "null"]
+        description: Next human gate, or null when none remains.
+      blocked_on:
+        type: [string, "null"]
+        description: What is blocking progress, or null when the product is not blocked.
+      github_repo:
+        type: string
+        description: GitHub URL or local path of the product repository.
+      vikunja_project_id:
+        type: [integer, "null"]
+        description: Vikunja project id, or null if the card is not linked yet.
+      vikunja_task_id:
+        type: [integer, "null"]
+        description: Vikunja task id, or null if the card is not linked yet.
+      vikunja_card_url:
+        type: string
+        description: URL of the Vikunja card, or an empty string.
+      google_drive_folder_id:
+        type: string
+        description: Google Drive folder id, or an empty string.
+      prd_path:
+        type: string
+        description: Path of the product PRD. Default is docs/PRD.md.
+      prd_version:
+        type: string
+        description: Version label of the current PRD.
+      stages:
+        type: object
+        description: Map of stage title to a uniform progress record.
+        additionalProperties:
+          $ref: "#/definitions/stageProgress"
+      metrics:
+        $ref: "#/definitions/metrics"
+      pricing_scenarios:
+        $ref: "#/definitions/pricingScenarios"
+      decisions:
+        type: array
+        items:
+          $ref: "#/definitions/decision"
+      open_questions:
+        type: array
+        items:
+          $ref: "#/definitions/openQuestion"
+      sync:
+        $ref: "#/definitions/syncMetadata"
+
+  pricingDbCompetitor:
+    type: object
+    description: One row in pricing.db table competitors.
+    additionalProperties: false
+    required:
+      - id
+      - name
+      - website_url
+      - segment_group
+      - executive_summary
+      - product_summary
+      - value_proposition
+      - estimated_market_cap
+      - target_customer
+      - is_top_3_largest
+      - size_rank
+      - source_url
+      - scraped_at
+    properties:
+      id:
+        type: integer
+        description: SQLite primary key.
+      name:
+        type: string
+        description: Competitor company name.
+      website_url:
+        type: string
+        description: Public website.
+      segment_group:
+        type: string
+        description: Product-type or market-segment grouping used for tighter price stats.
+      executive_summary:
+        type: string
+        description: Short summary of the company.
+      product_summary:
+        type: string
+        description: Short summary of the competing product.
+      value_proposition:
+        type: string
+        description: Why a customer would pick this competitor.
+      estimated_market_cap:
+        type: string
+        description: Estimated market cap or company size, as text so private firms can be described.
+      target_customer:
+        type: string
+        description: Who this competitor sells to.
+      is_top_3_largest:
+        type: integer
+        enum: [0, 1]
+        description: 1 when this company is one of the three largest in the scan.
+      size_rank:
+        type: [integer, "null"]
+        description: 1 is the largest company. Null when size is unknown.
+      source_url:
+        type: string
+        description: Page the competitor facts were taken from.
+      scraped_at:
+        $ref: "#/definitions/utcTimestamp"
+
+  pricingDbScenario:
+    type: object
+    description: One row in pricing.db table pricing_scenarios.
+    additionalProperties: false
+    required:
+      - id
+      - competitor_id
+      - scenario_type
+      - label
+      - normalized_amount_usd
+      - billing_interval
+      - currency
+      - scenario_json
+      - source_url
+      - scraped_at
+    properties:
+      id:
+        type: integer
+        description: SQLite primary key.
+      competitor_id:
+        type: integer
+        description: Foreign key to competitors.id.
+      scenario_type:
+        $ref: "#/definitions/scenarioType"
+      label:
+        type: string
+        description: Offer name stored with the scenario.
+      normalized_amount_usd:
+        type: [number, "null"]
+        description: Comparable USD number used for low, high, mean, and median.
+      billing_interval:
+        type: [string, "null"]
+        description: Billing interval when the offer has one.
+      currency:
+        type: string
+        description: Original currency of the scraped price.
+      scenario_json:
+        type: string
+        description: Full structured scenario object matching the pricing scenario schema, stored as JSON text.
+      source_url:
+        type: string
+        description: Page the price was taken from.
+      scraped_at:
+        $ref: "#/definitions/utcTimestamp"
+
+  pricingDbAnalysisRun:
+    type: object
+    description: One row in pricing.db table analysis_runs.
+    additionalProperties: false
+    required: [id, run_at, total_competitors, segmented, summary_json]
+    properties:
+      id:
+        type: integer
+        description: SQLite primary key.
+      run_at:
+        $ref: "#/definitions/utcTimestamp"
+      total_competitors:
+        type: integer
+        minimum: 0
+        description: How many competitors were included in this analysis.
+      segmented:
+        type: integer
+        enum: [0, 1]
+        description: 1 when the report split competitors into tighter segment groups.
+      summary_json:
+        type: string
+        description: JSON snapshot of N, low, high, mean, median, featured competitors, and segment stats.
+
+  pricingDb:
+    type: object
+    description: Tables stored in each product data/pricing.db file.
+    additionalProperties: false
+    required: [competitors, pricing_scenarios, analysis_runs]
+    properties:
+      competitors:
+        type: array
+        items:
+          $ref: "#/definitions/pricingDbCompetitor"
+      pricing_scenarios:
+        type: array
+        items:
+          $ref: "#/definitions/pricingDbScenario"
+      analysis_runs:
+        type: array
+        items:
+          $ref: "#/definitions/pricingDbAnalysisRun"
+
+type: object
+description: Root document. Load definitions.productState to validate PROJECT_STATE.yaml.
+properties:
+  product_state:
+    $ref: "#/definitions/productState"
+  pricing_scenarios:
+    $ref: "#/definitions/pricingScenarios"
+  pricing_db:
+    $ref: "#/definitions/pricingDb"

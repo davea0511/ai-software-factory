@@ -1,0 +1,1126 @@
+"""Per-product Git tracker for factory discovery and delivery work.
+
+Each product gets a local working copy with ``PROJECT_STATE.yaml``,
+``ACTIVITY_LOG.md``, ``STATUS.md``, ``docs/PRD.md``, ``docs/discovery/``,
+and ``data/pricing.db``. Every recorded action updates those files, commits
+locally, and pushes to GitHub only when ``PRODUCT_GIT_SYNC=true``. A failed
+or disabled push never crashes a stage run: the local commit stays, and
+``sync.pending_push`` is set so a later ``sync`` can retry.
+
+The factory runner calls this module only when a product repo mapping or
+``PRODUCT_REPOS_DIR`` is configured. Existing deployments stay unchanged
+when those settings are empty.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from gatekeeper import HUMAN_GATES, TRACKS, is_placeholder
+from pricing_db import PricingDatabase, default_pricing_db_path, parse_pricing_data_block
+
+logger = logging.getLogger("product_tracker")
+
+SCHEMA_VERSION = "1.0.0"
+DEFAULT_REPOS_DIR = "/srv/factory/repos"
+DEFAULT_OWNER = "David Austin"
+DEFAULT_PRD_PATH = "docs/PRD.md"
+SCHEMA_PATH = Path(__file__).resolve().parent / "schema" / "PRODUCT_STATE_SCHEMA.yaml"
+
+STAGE_STATUS_VALUES = ("not_started", "running", "succeeded", "failed", "skipped")
+PRODUCT_STATUS_VALUES = ("discovery", "gate_review", "building", "launched", "paused", "killed")
+SCENARIO_KEYS = (
+    "one_time",
+    "recurring",
+    "tiered",
+    "usage_based",
+    "hybrid",
+    "freemium_or_trial",
+    "custom_quote",
+)
+
+_SLUG = re.compile(r"[^a-z0-9]+")
+_SAFE_FILE = re.compile(r"[^A-Za-z0-9._-]+")
+
+PRD_TEMPLATE = """# {name}
+
+## Problem
+Describe the problem this product solves.
+
+## Users
+Who has this problem, and who pays.
+
+## Scope
+What the first version includes.
+
+## Non-goals
+What this product will not do yet.
+
+## Acceptance criteria
+- [ ] Criterion 1
+- [ ] Criterion 2
+"""
+
+
+class ProductTrackerError(RuntimeError):
+    """A product tracking update could not be finished."""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def slugify(value: str) -> str:
+    text = _SLUG.sub("-", (value or "").strip().lower()).strip("-")
+    return text or "product"
+
+
+def repos_dir_from_env(override: str | None = None) -> Path:
+    raw = (override or os.environ.get("PRODUCT_REPOS_DIR", "")).strip()
+    if not raw or is_placeholder(raw):
+        raw = DEFAULT_REPOS_DIR
+    return Path(raw).expanduser()
+
+
+def git_sync_enabled(override: bool | None = None) -> bool:
+    if override is not None:
+        return bool(override)
+    return _env_flag("PRODUCT_GIT_SYNC", default=False)
+
+
+def tracking_configured(
+    *,
+    repos_dir: str | None = None,
+    repo_map: str | None = None,
+) -> bool:
+    """True when the runner should write per-product tracking files."""
+    directory = (repos_dir if repos_dir is not None else os.environ.get("PRODUCT_REPOS_DIR", "")).strip()
+    mapping = (repo_map if repo_map is not None else os.environ.get("PRODUCT_REPO_MAP", "")).strip()
+    if directory and not is_placeholder(directory):
+        return True
+    if mapping and not is_placeholder(mapping):
+        return True
+    return False
+
+
+def parse_repo_map(value: str | None = None) -> dict[str, str]:
+    """Read PRODUCT_REPO_MAP as JSON or ``key:slug`` pairs."""
+    raw = (value if value is not None else os.environ.get("PRODUCT_REPO_MAP", "")).strip()
+    if not raw or is_placeholder(raw):
+        return {}
+    if raw.startswith("{"):
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.warning("PRODUCT_REPO_MAP is not valid JSON")
+            return {}
+        if not isinstance(loaded, dict):
+            return {}
+        return {str(key).strip(): slugify(str(item)) for key, item in loaded.items() if str(key).strip()}
+    mapping: dict[str, str] = {}
+    for chunk in re.split(r"[,;]", raw):
+        piece = chunk.strip()
+        if not piece or ":" not in piece:
+            continue
+        key, slug = piece.split(":", 1)
+        if key.strip() and slug.strip():
+            mapping[key.strip()] = slugify(slug)
+    return mapping
+
+
+def resolve_product_slug(
+    *,
+    task_id: int | None = None,
+    identifier: str = "",
+    title: str = "",
+    repo_map: dict[str, str] | None = None,
+) -> str:
+    mapping = repo_map if repo_map is not None else parse_repo_map()
+    keys = []
+    if task_id is not None:
+        keys.append(str(task_id))
+    if identifier.strip():
+        keys.append(identifier.strip())
+    if title.strip():
+        keys.append(title.strip())
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+        lowered = key.casefold()
+        for mapped_key, slug in mapping.items():
+            if mapped_key.casefold() == lowered:
+                return slug
+    if identifier.strip():
+        return slugify(identifier)
+    if title.strip():
+        return slugify(title)
+    if task_id is not None:
+        return f"task-{task_id}"
+    return "product"
+
+
+def product_repo_path(slug: str, repos_dir: str | Path | None = None) -> Path:
+    root = Path(repos_dir) if repos_dir is not None else repos_dir_from_env()
+    return root / slugify(slug)
+
+
+def load_schema(path: Path | None = None) -> dict[str, Any]:
+    schema_path = path or SCHEMA_PATH
+    loaded = yaml.safe_load(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ProductTrackerError("PRODUCT_STATE_SCHEMA.yaml must be a mapping")
+    return loaded
+
+
+def validate_product_state(data: dict[str, Any], schema: dict[str, Any] | None = None) -> list[str]:
+    """Return plain-language problems. An empty list means the file is valid."""
+    document = schema or load_schema()
+    definitions = document.get("definitions") if isinstance(document.get("definitions"), dict) else {}
+    product_schema = definitions.get("productState")
+    if not isinstance(product_schema, dict):
+        return ["schema is missing definitions.productState"]
+    return _validate(data, product_schema, document, "$")
+
+
+def validate_pricing_scenarios(data: dict[str, Any], schema: dict[str, Any] | None = None) -> list[str]:
+    document = schema or load_schema()
+    definitions = document.get("definitions") if isinstance(document.get("definitions"), dict) else {}
+    pricing_schema = definitions.get("pricingScenarios")
+    if not isinstance(pricing_schema, dict):
+        return ["schema is missing definitions.pricingScenarios"]
+    return _validate(data, pricing_schema, document, "$.pricing_scenarios")
+
+
+def empty_stage_progress() -> dict[str, Any]:
+    return {
+        "status": "not_started",
+        "run_count": 0,
+        "last_run_at": None,
+        "artifact_path": None,
+        "source_count": 0,
+        "summary": "",
+    }
+
+
+def empty_pricing_scenarios() -> dict[str, list]:
+    return {key: [] for key in SCENARIO_KEYS}
+
+
+def all_stage_titles() -> list[str]:
+    titles: list[str] = []
+    for track in ("A", "B"):
+        titles.extend(TRACKS[track])
+    return titles
+
+
+def default_product_state(
+    *,
+    slug: str,
+    name: str,
+    owner: str = DEFAULT_OWNER,
+    github_repo: str = "",
+    vikunja_project_id: int | None = None,
+    vikunja_task_id: int | None = None,
+    vikunja_card_url: str = "",
+    google_drive_folder_id: str = "",
+    product_id: str = "",
+) -> dict[str, Any]:
+    now = utc_now()
+    clean_slug = slugify(slug)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "product_id": product_id or clean_slug,
+        "slug": clean_slug,
+        "name": name.strip() or clean_slug,
+        "owner": owner.strip() or DEFAULT_OWNER,
+        "created_at": now,
+        "updated_at": now,
+        "status": "discovery",
+        "current_track": "A",
+        "current_stage": TRACKS["A"][0],
+        "next_gate": "08. Human Go/No-Go Review Gate",
+        "blocked_on": None,
+        "github_repo": github_repo,
+        "vikunja_project_id": vikunja_project_id,
+        "vikunja_task_id": vikunja_task_id,
+        "vikunja_card_url": vikunja_card_url,
+        "google_drive_folder_id": google_drive_folder_id,
+        "prd_path": DEFAULT_PRD_PATH,
+        "prd_version": "0.1.0",
+        "stages": {title: empty_stage_progress() for title in all_stage_titles()},
+        "metrics": {
+            "target_icp_revenue_min_usd": None,
+            "target_icp_revenue_max_usd": None,
+            "estimated_gross_margin_pct": {"low": None, "base": None, "high": None, "notes": ""},
+            "validation_interviews_target": 0,
+            "validation_interviews_completed": 0,
+            "target_conversion_rate_pct": None,
+            "custom_metrics": [],
+        },
+        "pricing_scenarios": empty_pricing_scenarios(),
+        "decisions": [],
+        "open_questions": [],
+        "sync": {
+            "last_synced_at": None,
+            "last_commit_sha": None,
+            "pending_push": False,
+        },
+    }
+
+
+def render_status_md(state: dict[str, Any]) -> str:
+    """Human-readable dashboard generated from PROJECT_STATE.yaml."""
+    lines = [
+        f"# {state.get('name') or state.get('slug') or 'Product'}",
+        "",
+        f"- Product id: {state.get('product_id')}",
+        f"- Slug: {state.get('slug')}",
+        f"- Owner: {state.get('owner')}",
+        f"- Status: {state.get('status')}",
+        f"- Track: {state.get('current_track')}",
+        f"- Current stage: {state.get('current_stage')}",
+        f"- Next gate: {state.get('next_gate') or 'none'}",
+        f"- Blocked on: {state.get('blocked_on') or 'none'}",
+        f"- Updated: {state.get('updated_at')}",
+        "",
+        "## Links",
+        "",
+        f"- GitHub: {state.get('github_repo') or 'not set'}",
+        f"- Vikunja card: {state.get('vikunja_card_url') or 'not set'}",
+        f"- Drive folder: {state.get('google_drive_folder_id') or 'not set'}",
+        f"- PRD: {state.get('prd_path')} (version {state.get('prd_version')})",
+        "",
+        "## Stage progress",
+        "",
+        "| Stage | Status | Runs | Last run | Summary |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    stages = state.get("stages") if isinstance(state.get("stages"), dict) else {}
+    for title in all_stage_titles():
+        entry = stages.get(title) if isinstance(stages.get(title), dict) else empty_stage_progress()
+        summary = str(entry.get("summary") or "").replace("|", "/")
+        lines.append(
+            f"| {title} | {entry.get('status')} | {entry.get('run_count')} | "
+            f"{entry.get('last_run_at') or ''} | {summary} |"
+        )
+    metrics = state.get("metrics") if isinstance(state.get("metrics"), dict) else {}
+    margin = metrics.get("estimated_gross_margin_pct")
+    lines.extend(
+        [
+            "",
+            "## Metrics",
+            "",
+            f"- Target ICP revenue: {metrics.get('target_icp_revenue_min_usd')} to {metrics.get('target_icp_revenue_max_usd')} USD",
+            f"- Estimated gross margin: {margin}",
+            f"- Validation interviews: {metrics.get('validation_interviews_completed')} / {metrics.get('validation_interviews_target')}",
+            f"- Target conversion rate: {metrics.get('target_conversion_rate_pct')}",
+            "",
+            "## Decisions",
+            "",
+        ]
+    )
+    decisions = state.get("decisions") if isinstance(state.get("decisions"), list) else []
+    if not decisions:
+        lines.append("No decisions recorded yet.")
+    else:
+        for item in decisions:
+            if not isinstance(item, dict):
+                continue
+            gate = "gate" if item.get("is_gate") else "stage"
+            lines.append(
+                f"- {item.get('decision_id')}: {item.get('topic')} -> {item.get('choice')} "
+                f"({gate}, {item.get('stage')})"
+            )
+    questions = state.get("open_questions") if isinstance(state.get("open_questions"), list) else []
+    lines.extend(["", "## Open questions", ""])
+    open_items = [item for item in questions if isinstance(item, dict) and item.get("status") == "open"]
+    if not open_items:
+        lines.append("No open questions.")
+    else:
+        for item in open_items:
+            lines.append(f"- {item.get('id')}: {item.get('question')}")
+    sync = state.get("sync") if isinstance(state.get("sync"), dict) else {}
+    lines.extend(
+        [
+            "",
+            "## Sync",
+            "",
+            f"- Last commit: {sync.get('last_commit_sha') or 'none'}",
+            f"- Last GitHub sync: {sync.get('last_synced_at') or 'none'}",
+            f"- Pending push: {sync.get('pending_push')}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+class ProductTracker:
+    """Read and write one product working copy."""
+
+    def __init__(
+        self,
+        repo: str | Path,
+        *,
+        git_sync: bool | None = None,
+        schema_path: Path | None = None,
+    ):
+        self.repo = Path(repo)
+        self.git_sync = git_sync_enabled(git_sync)
+        self.schema_path = schema_path or SCHEMA_PATH
+
+    @property
+    def state_path(self) -> Path:
+        return self.repo / "PROJECT_STATE.yaml"
+
+    @property
+    def activity_path(self) -> Path:
+        return self.repo / "ACTIVITY_LOG.md"
+
+    @property
+    def status_path(self) -> Path:
+        return self.repo / "STATUS.md"
+
+    @property
+    def pricing_path(self) -> Path:
+        return default_pricing_db_path(self.repo)
+
+    def load_state(self) -> dict[str, Any]:
+        if not self.state_path.is_file():
+            raise ProductTrackerError(f"PROJECT_STATE.yaml not found at {self.state_path}")
+        loaded = yaml.safe_load(self.state_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ProductTrackerError("PROJECT_STATE.yaml must be a mapping")
+        return loaded
+
+    def save_state(self, state: dict[str, Any]) -> None:
+        problems = validate_product_state(state, load_schema(self.schema_path))
+        if problems:
+            raise ProductTrackerError("PROJECT_STATE.yaml failed schema checks: " + "; ".join(problems[:8]))
+        self.state_path.write_text(
+            yaml.safe_dump(state, sort_keys=False, allow_unicode=True, default_flow_style=False),
+            encoding="utf-8",
+        )
+
+    def append_activity(self, action: str, detail: str = "") -> None:
+        stamp = utc_now()
+        line = f"- {stamp} | {action}"
+        if detail.strip():
+            line += f" | {detail.strip()}"
+        if not self.activity_path.is_file():
+            self.activity_path.write_text("# Activity log\n\n", encoding="utf-8")
+        with self.activity_path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+    def render_status(self, state: dict[str, Any] | None = None) -> None:
+        current = state if state is not None else self.load_state()
+        self.status_path.write_text(render_status_md(current), encoding="utf-8")
+
+    def ensure_layout(self, state: dict[str, Any]) -> None:
+        self.repo.mkdir(parents=True, exist_ok=True)
+        (self.repo / "docs" / "discovery").mkdir(parents=True, exist_ok=True)
+        gitkeep = self.repo / "docs" / "discovery" / ".gitkeep"
+        if not gitkeep.exists():
+            gitkeep.write_text("", encoding="utf-8")
+        prd = self.repo / DEFAULT_PRD_PATH
+        if not prd.exists():
+            prd.write_text(PRD_TEMPLATE.format(name=state.get("name") or state.get("slug")), encoding="utf-8")
+        gitignore = self.repo / ".gitignore"
+        if not gitignore.exists():
+            gitignore.write_text("__pycache__/\n*.py[cod]\n*.db-wal\n*.db-shm\n", encoding="utf-8")
+        db = PricingDatabase(self.pricing_path)
+        try:
+            db.init()
+        finally:
+            db.close()
+        if not self.activity_path.exists():
+            self.activity_path.write_text("# Activity log\n\n", encoding="utf-8")
+
+    def commit_and_sync(self, message: str, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        current = state if state is not None else self.load_state()
+        current["updated_at"] = utc_now()
+        self.save_state(current)
+        self.render_status(current)
+        self._ensure_git()
+        self._git_commit(message)
+        sha = self._git_stdout("rev-parse", "HEAD")
+        current["sync"]["last_commit_sha"] = sha
+        pushed = False
+        if self.git_sync:
+            pushed = self._git_push()
+            if pushed:
+                current["sync"]["pending_push"] = False
+                current["sync"]["last_synced_at"] = utc_now()
+            else:
+                current["sync"]["pending_push"] = True
+        else:
+            current["sync"]["pending_push"] = True
+        current["updated_at"] = utc_now()
+        self.save_state(current)
+        self.render_status(current)
+        # Record the SHA after the state file rewrite so STATUS.md stays current.
+        if self._has_uncommitted():
+            self._git_commit("product: record sync metadata")
+            current["sync"]["last_commit_sha"] = self._git_stdout("rev-parse", "HEAD")
+            self.save_state(current)
+            self.render_status(current)
+            if self._has_uncommitted():
+                self._git_commit("product: record sync metadata")
+                current["sync"]["last_commit_sha"] = self._git_stdout("rev-parse", "HEAD")
+                self.save_state(current)
+        return current
+
+    def record_action(self, action: str, detail: str = "", *, commit: bool = True) -> dict[str, Any]:
+        state = self.load_state()
+        self.append_activity(action, detail)
+        if not commit:
+            state["updated_at"] = utc_now()
+            self.save_state(state)
+            self.render_status(state)
+            return state
+        return self.commit_and_sync(f"product: {action}", state)
+
+    def record_stage(
+        self,
+        stage: str,
+        status: str,
+        *,
+        summary: str = "",
+        artifact_path: str | None = None,
+        source_count: int = 0,
+        artifact_text: str | None = None,
+        track: str | None = None,
+    ) -> dict[str, Any]:
+        if status not in STAGE_STATUS_VALUES:
+            raise ProductTrackerError(f"unknown stage status: {status}")
+        state = self.load_state()
+        stages = state.setdefault("stages", {})
+        entry = stages.get(stage) if isinstance(stages.get(stage), dict) else empty_stage_progress()
+        if status == "running":
+            entry["run_count"] = int(entry.get("run_count") or 0) + 1
+        entry["status"] = status
+        entry["last_run_at"] = utc_now()
+        if summary:
+            entry["summary"] = summary
+        if source_count:
+            entry["source_count"] = int(source_count)
+        copied = None
+        if artifact_text is not None:
+            copied = self.copy_discovery_writeup(stage, artifact_text)
+        if artifact_path or copied:
+            entry["artifact_path"] = copied or artifact_path
+        stages[stage] = entry
+        if track in {"A", "B"}:
+            state["current_track"] = track
+        state["current_stage"] = stage
+        state["next_gate"] = _next_gate(state.get("current_track"), stage)
+        if stage in HUMAN_GATES:
+            state["status"] = "gate_review"
+        elif status == "failed":
+            state["blocked_on"] = f"{stage} failed"
+        elif status == "succeeded":
+            state["blocked_on"] = None
+        if artifact_text and stage == "02. Market & Competitor Wide Scan":
+            self.ingest_stage_pricing(artifact_text)
+        self.append_activity("stage", f"{stage} {status}")
+        return self.commit_and_sync(f"product: {stage} {status}", state)
+
+    def record_decision(
+        self,
+        *,
+        topic: str,
+        choice: str,
+        rationale: str,
+        decided_by: str,
+        stage: str = "",
+        is_gate: bool = False,
+        quantifiable_impact: str = "",
+    ) -> dict[str, Any]:
+        state = self.load_state()
+        decisions = state.setdefault("decisions", [])
+        decision_id = f"dec-{len(decisions) + 1:04d}"
+        decisions.append(
+            {
+                "decision_id": decision_id,
+                "date": utc_now(),
+                "stage": stage or str(state.get("current_stage") or ""),
+                "is_gate": bool(is_gate),
+                "topic": topic,
+                "choice": choice,
+                "rationale": rationale,
+                "decided_by": decided_by,
+                "quantifiable_impact": quantifiable_impact,
+            }
+        )
+        self.append_activity("decision", f"{decision_id} {topic}")
+        return self.commit_and_sync(f"product: decision {decision_id}", state)
+
+    def copy_discovery_writeup(self, stage: str, text: str) -> str:
+        discovery = self.repo / "docs" / "discovery"
+        discovery.mkdir(parents=True, exist_ok=True)
+        filename = _SAFE_FILE.sub("-", stage).strip("-").lower() + ".md"
+        path = discovery / filename
+        path.write_text(text, encoding="utf-8")
+        return f"docs/discovery/{filename}"
+
+    def ingest_stage_pricing(self, artifact_text: str) -> dict[str, int] | None:
+        payload = parse_pricing_data_block(artifact_text)
+        if payload is None:
+            return None
+        db = PricingDatabase(self.pricing_path)
+        try:
+            db.init()
+            counts = db.ingest_pricing_data(payload, replace=True)
+            analysis = db.analyze()
+            db.record_analysis_run(analysis)
+            report = db.render_markdown_report(analysis)
+        finally:
+            db.close()
+        report_path = self.repo / "docs" / "discovery" / "02-competitive-pricing.md"
+        report_path.write_text(report, encoding="utf-8")
+        self.append_activity(
+            "pricing",
+            f"ingested {counts['competitors']} competitors and {counts['scenarios']} scenarios",
+        )
+        return counts
+
+    def sync(self) -> dict[str, Any]:
+        state = self.load_state()
+        self._ensure_git()
+        if self.git_sync:
+            pushed = self._git_push()
+            state["sync"]["pending_push"] = not pushed
+            if pushed:
+                state["sync"]["last_synced_at"] = utc_now()
+        else:
+            state["sync"]["pending_push"] = True
+        state["sync"]["last_commit_sha"] = self._git_stdout("rev-parse", "HEAD") if self._git_ok() else None
+        self.append_activity("sync", "pushed" if not state["sync"]["pending_push"] else "pending_push")
+        return self.commit_and_sync("product: sync", state)
+
+    def _ensure_git(self) -> None:
+        if (self.repo / ".git").exists():
+            return
+        self.repo.mkdir(parents=True, exist_ok=True)
+        result = self._git("init", "-b", "main")
+        if result.returncode != 0:
+            raise ProductTrackerError(result.stderr.strip() or "git init failed")
+
+    def _git_ok(self) -> bool:
+        result = self._git("rev-parse", "HEAD")
+        return result.returncode == 0
+
+    def _has_uncommitted(self) -> bool:
+        self._git("add", "-A")
+        staged = self._git("diff", "--cached", "--quiet")
+        return staged.returncode == 1
+
+    def _git_commit(self, message: str) -> None:
+        added = self._git("add", "-A")
+        if added.returncode != 0:
+            raise ProductTrackerError(added.stderr.strip() or "git add failed")
+        staged = self._git("diff", "--cached", "--quiet")
+        if staged.returncode == 0:
+            return
+        if staged.returncode != 1:
+            raise ProductTrackerError(staged.stderr.strip() or "git diff failed")
+        committed = self._git(
+            "-c",
+            "user.name=factory-product-tracker",
+            "-c",
+            "user.email=factory-product-tracker@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            message[:120],
+        )
+        if committed.returncode != 0:
+            detail = committed.stderr.strip() or committed.stdout.strip() or "git commit failed"
+            raise ProductTrackerError(detail)
+
+    def _git_push(self) -> bool:
+        remote = self._git("remote")
+        if remote.returncode != 0 or not remote.stdout.strip():
+            logger.warning("product git push skipped: no remote for %s", self.repo)
+            return False
+        pushed = self._git("push", "-u", "origin", "HEAD")
+        if pushed.returncode != 0:
+            logger.warning("product git push failed for %s", self.repo)
+            return False
+        return True
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _git_stdout(self, *args: str) -> str:
+        result = self._git(*args)
+        if result.returncode != 0:
+            raise ProductTrackerError(result.stderr.strip() or f"git {' '.join(args)} failed")
+        return result.stdout.strip()
+
+
+def init_product(
+    *,
+    slug: str,
+    name: str,
+    repo: str = "",
+    repos_dir: str | Path | None = None,
+    owner: str = DEFAULT_OWNER,
+    vikunja_project_id: int | None = None,
+    vikunja_task_id: int | None = None,
+    vikunja_card_url: str = "",
+    google_drive_folder_id: str = "",
+    product_id: str = "",
+    git_sync: bool | None = None,
+) -> Path:
+    """Create the product working copy and required files if they are missing."""
+    clean_slug = slugify(slug)
+    dest = Path(repo).expanduser() if repo and not _looks_like_git_url(repo) else product_repo_path(clean_slug, repos_dir)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    github_repo = repo if _looks_like_git_url(repo) else str(dest)
+    if _looks_like_git_url(repo) and not dest.exists():
+        cloned = subprocess.run(
+            ["git", "clone", repo, str(dest)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cloned.returncode != 0:
+            logger.warning("git clone failed for %s; creating a local repo instead", clean_slug)
+            dest.mkdir(parents=True, exist_ok=True)
+    tracker = ProductTracker(dest, git_sync=git_sync)
+    if tracker.state_path.is_file():
+        state = tracker.load_state()
+        tracker.ensure_layout(state)
+        tracker.render_status(state)
+        return dest
+    state = default_product_state(
+        slug=clean_slug,
+        name=name,
+        owner=owner,
+        github_repo=github_repo,
+        vikunja_project_id=vikunja_project_id,
+        vikunja_task_id=vikunja_task_id,
+        vikunja_card_url=vikunja_card_url,
+        google_drive_folder_id=google_drive_folder_id,
+        product_id=product_id or clean_slug,
+    )
+    tracker.ensure_layout(state)
+    tracker.save_state(state)
+    tracker.append_activity("init", f"created product {clean_slug}")
+    tracker.render_status(state)
+    tracker.commit_and_sync("product: init", state)
+    if github_repo and _looks_like_git_url(github_repo):
+        remotes = tracker._git("remote")
+        if remotes.returncode == 0 and "origin" not in remotes.stdout.split():
+            tracker._git("remote", "add", "origin", github_repo)
+    return dest
+
+
+def maybe_track_card_move(
+    *,
+    task_id: int,
+    identifier: str,
+    title: str,
+    track: str,
+    stage: str,
+    project_id: int | None = None,
+    settings: Any = None,
+) -> None:
+    """Update a product repo after a Vikunja card move. Never raises to the caller."""
+    try:
+        if not _tracking_enabled(settings):
+            return
+        tracker = _tracker_for_task(
+            task_id=task_id,
+            identifier=identifier,
+            title=title,
+            project_id=project_id,
+            settings=settings,
+            create=True,
+        )
+        if tracker is None:
+            return
+        state = tracker.load_state()
+        state["current_track"] = track
+        state["current_stage"] = stage
+        state["next_gate"] = _next_gate(track, stage)
+        if project_id is not None:
+            state["vikunja_project_id"] = project_id
+        state["vikunja_task_id"] = task_id
+        if stage in HUMAN_GATES:
+            state["status"] = "gate_review"
+        tracker.append_activity("card_move", f"Track {track} {stage}")
+        tracker.commit_and_sync(f"product: card moved to {stage}", state)
+    except Exception:
+        logger.exception("product tracker card move failed for task %s", task_id)
+
+
+def maybe_track_stage_event(
+    *,
+    task_id: int,
+    identifier: str,
+    title: str,
+    track: str,
+    stage: str,
+    status: str,
+    summary: str = "",
+    artifact_text: str | None = None,
+    source_count: int = 0,
+    settings: Any = None,
+) -> None:
+    """Record a stage start, success, or failure. Never raises to the caller."""
+    try:
+        if not _tracking_enabled(settings):
+            return
+        tracker = _tracker_for_task(
+            task_id=task_id,
+            identifier=identifier,
+            title=title,
+            settings=settings,
+            create=True,
+        )
+        if tracker is None:
+            return
+        tracker.record_stage(
+            stage,
+            status,
+            summary=summary,
+            source_count=source_count,
+            artifact_text=artifact_text,
+            track=track,
+        )
+    except Exception:
+        logger.exception("product tracker stage update failed for task %s %s", task_id, stage)
+
+
+def backfill_product(
+    *,
+    slug: str,
+    artifacts_dir: str | Path,
+    identifier: str = "",
+    repos_dir: str | Path | None = None,
+    git_sync: bool | None = None,
+) -> Path:
+    """Copy saved stage write-ups into an existing product repo."""
+    dest = product_repo_path(slug, repos_dir)
+    tracker = ProductTracker(dest, git_sync=git_sync)
+    if not tracker.state_path.is_file():
+        raise ProductTrackerError(f"product repo is not initialized: {dest}")
+    root = Path(artifacts_dir)
+    ident = identifier.strip() or slug
+    copied = 0
+    for path in sorted(root.rglob("*.md")):
+        text = path.read_text(encoding="utf-8")
+        stage = _stage_from_artifact(path, text)
+        if not stage:
+            continue
+        if ident and ident not in str(path) and ident not in text[:200]:
+            continue
+        tracker.copy_discovery_writeup(stage, text)
+        if stage == "02. Market & Competitor Wide Scan":
+            tracker.ingest_stage_pricing(text)
+        copied += 1
+    tracker.append_activity("backfill", f"copied {copied} write-ups")
+    tracker.commit_and_sync("product: backfill", tracker.load_state())
+    return dest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="product_tracker")
+    parser.add_argument("--repos-dir", default="", help="Override PRODUCT_REPOS_DIR")
+    parser.add_argument("--git-sync", action="store_true", help="Push after local commits")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    init_parser = sub.add_parser("init", help="Create a product working copy")
+    init_parser.add_argument("--slug", required=True)
+    init_parser.add_argument("--name", required=True)
+    init_parser.add_argument("--repo", default="")
+    init_parser.add_argument("--owner", default=DEFAULT_OWNER)
+    init_parser.add_argument("--vikunja-project-id", type=int, default=None)
+    init_parser.add_argument("--vikunja-task-id", type=int, default=None)
+    init_parser.add_argument("--vikunja-card-url", default="")
+    init_parser.add_argument("--google-drive-folder-id", default="")
+    init_parser.add_argument("--product-id", default="")
+
+    action_parser = sub.add_parser("record-action", help="Append an activity log entry")
+    action_parser.add_argument("--slug", required=True)
+    action_parser.add_argument("--action", required=True)
+    action_parser.add_argument("--detail", default="")
+
+    stage_parser = sub.add_parser("record-stage", help="Update one stage progress record")
+    stage_parser.add_argument("--slug", required=True)
+    stage_parser.add_argument("--stage", required=True)
+    stage_parser.add_argument("--status", required=True, choices=STAGE_STATUS_VALUES)
+    stage_parser.add_argument("--summary", default="")
+    stage_parser.add_argument("--artifact", default="")
+    stage_parser.add_argument("--track", default="")
+
+    decision_parser = sub.add_parser("record-decision", help="Save a decision or gate outcome")
+    decision_parser.add_argument("--slug", required=True)
+    decision_parser.add_argument("--topic", required=True)
+    decision_parser.add_argument("--choice", required=True)
+    decision_parser.add_argument("--rationale", default="")
+    decision_parser.add_argument("--decided-by", default=DEFAULT_OWNER)
+    decision_parser.add_argument("--stage", default="")
+    decision_parser.add_argument("--gate", action="store_true")
+    decision_parser.add_argument("--impact", default="")
+
+    sync_parser = sub.add_parser("sync", help="Retry a pending GitHub push")
+    sync_parser.add_argument("--slug", required=True)
+
+    backfill_parser = sub.add_parser("backfill", help="Copy saved stage write-ups into the product repo")
+    backfill_parser.add_argument("--slug", required=True)
+    backfill_parser.add_argument("--artifacts-dir", required=True)
+    backfill_parser.add_argument("--identifier", default="")
+
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    repos_dir = args.repos_dir or None
+    git_sync = True if args.git_sync else None
+    try:
+        if args.command == "init":
+            path = init_product(
+                slug=args.slug,
+                name=args.name,
+                repo=args.repo,
+                repos_dir=repos_dir,
+                owner=args.owner,
+                vikunja_project_id=args.vikunja_project_id,
+                vikunja_task_id=args.vikunja_task_id,
+                vikunja_card_url=args.vikunja_card_url,
+                google_drive_folder_id=args.google_drive_folder_id,
+                product_id=args.product_id,
+                git_sync=git_sync,
+            )
+            print(f"product_tracker: initialized {path}")
+            return 0
+        tracker = ProductTracker(product_repo_path(args.slug, repos_dir), git_sync=git_sync)
+        if args.command == "record-action":
+            tracker.record_action(args.action, args.detail)
+        elif args.command == "record-stage":
+            text = Path(args.artifact).read_text(encoding="utf-8") if args.artifact else None
+            tracker.record_stage(
+                args.stage,
+                args.status,
+                summary=args.summary,
+                artifact_text=text,
+                track=args.track or None,
+            )
+        elif args.command == "record-decision":
+            tracker.record_decision(
+                topic=args.topic,
+                choice=args.choice,
+                rationale=args.rationale,
+                decided_by=args.decided_by,
+                stage=args.stage,
+                is_gate=args.gate,
+                quantifiable_impact=args.impact,
+            )
+        elif args.command == "sync":
+            tracker.sync()
+        elif args.command == "backfill":
+            backfill_product(
+                slug=args.slug,
+                artifacts_dir=args.artifacts_dir,
+                identifier=args.identifier,
+                repos_dir=repos_dir,
+                git_sync=git_sync,
+            )
+        print(f"product_tracker: {args.command} finished")
+        return 0
+    except (ProductTrackerError, OSError, ValueError) as exc:
+        print(f"product_tracker: {exc}", file=sys.stderr)
+        return 1
+
+
+def _tracker_for_task(
+    *,
+    task_id: int,
+    identifier: str,
+    title: str,
+    project_id: int | None = None,
+    settings: Any = None,
+    create: bool = False,
+) -> ProductTracker | None:
+    repos_dir = _setting(settings, "product_repos_dir") or os.environ.get("PRODUCT_REPOS_DIR", "")
+    repo_map = parse_repo_map(_setting(settings, "product_repo_map") or None)
+    slug = resolve_product_slug(task_id=task_id, identifier=identifier, title=title, repo_map=repo_map)
+    dest = product_repo_path(slug, repos_dir or None)
+    git_sync = None
+    if settings is not None and hasattr(settings, "product_git_sync"):
+        git_sync = bool(settings.product_git_sync)
+    if not dest.exists() or not (dest / "PROJECT_STATE.yaml").is_file():
+        if not create:
+            return None
+        init_product(
+            slug=slug,
+            name=title or identifier or slug,
+            repos_dir=repos_dir or None,
+            vikunja_project_id=project_id,
+            vikunja_task_id=task_id,
+            product_id=identifier or slug,
+            git_sync=git_sync,
+        )
+    return ProductTracker(dest, git_sync=git_sync)
+
+
+def _tracking_enabled(settings: Any) -> bool:
+    if settings is not None:
+        repos_dir = getattr(settings, "product_repos_dir", "")
+        repo_map = getattr(settings, "product_repo_map", "")
+        return tracking_configured(repos_dir=str(repos_dir or ""), repo_map=str(repo_map or ""))
+    return tracking_configured()
+
+
+def _setting(settings: Any, name: str) -> str:
+    if settings is None:
+        return ""
+    value = getattr(settings, name, "")
+    return str(value or "").strip()
+
+
+def _next_gate(track: str | None, stage: str | None) -> str | None:
+    if not track or track not in TRACKS or not stage:
+        return None
+    stages = TRACKS[track]
+    try:
+        index = stages.index(stage)
+    except ValueError:
+        return None
+    for upcoming in stages[index:]:
+        if upcoming in HUMAN_GATES:
+            return upcoming
+    return None
+
+
+def _stage_from_artifact(path: Path, text: str) -> str:
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("# ") and " — " in line:
+            return line.split(" — ", 1)[1].strip()
+        if line.startswith("# ") and " - " in line:
+            return line.split(" - ", 1)[1].strip()
+    name = path.stem.replace("-", " ")
+    for title in all_stage_titles():
+        if title.casefold() in name.casefold() or slugify(title) in path.stem:
+            return title
+    return ""
+
+
+def _looks_like_git_url(value: str) -> bool:
+    text = (value or "").strip()
+    return text.startswith(("https://", "http://", "git@", "ssh://"))
+
+
+def _env_flag(name: str, *, default: bool) -> bool:
+    text = os.environ.get(name, "").strip().lower()
+    if not text:
+        return default
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _validate(value: Any, schema: dict[str, Any], root: dict[str, Any], path: str) -> list[str]:
+    problems: list[str] = []
+    if "$ref" in schema:
+        resolved = _resolve_ref(str(schema["$ref"]), root)
+        if resolved is None:
+            return [f"{path}: could not resolve {schema['$ref']}"]
+        return _validate(value, resolved, root, path)
+    expected = schema.get("type")
+    if expected is not None and not _type_ok(value, expected):
+        problems.append(f"{path}: expected {expected}, got {type(value).__name__}")
+        return problems
+    if "enum" in schema and value not in schema["enum"]:
+        problems.append(f"{path}: {value!r} is not an allowed value")
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < int(schema["minLength"]):
+            problems.append(f"{path}: shorter than {schema['minLength']}")
+        if "maxLength" in schema and len(value) > int(schema["maxLength"]):
+            problems.append(f"{path}: longer than {schema['maxLength']}")
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str) and re.search(pattern, value) is None:
+            problems.append(f"{path}: does not match {pattern}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            problems.append(f"{path}: below minimum {schema['minimum']}")
+    if isinstance(value, dict):
+        required = schema.get("required") if isinstance(schema.get("required"), list) else []
+        for key in required:
+            if key not in value:
+                problems.append(f"{path}: missing required field {key}")
+        properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        additional = schema.get("additionalProperties", True)
+        for key, item in value.items():
+            child = f"{path}.{key}"
+            if key in properties and isinstance(properties[key], dict):
+                problems.extend(_validate(item, properties[key], root, child))
+            elif additional is False:
+                problems.append(f"{child}: unexpected field")
+            elif isinstance(additional, dict):
+                problems.extend(_validate(item, additional, root, child))
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < int(schema["minItems"]):
+            problems.append(f"{path}: needs at least {schema['minItems']} items")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for index, item in enumerate(value):
+                problems.extend(_validate(item, item_schema, root, f"{path}[{index}]"))
+    return problems
+
+
+def _resolve_ref(ref: str, root: dict[str, Any]) -> dict[str, Any] | None:
+    if not ref.startswith("#/"):
+        return None
+    current: Any = root
+    for part in ref[2:].split("/"):
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current if isinstance(current, dict) else None
+
+
+def _type_ok(value: Any, expected: Any) -> bool:
+    names = expected if isinstance(expected, list) else [expected]
+    for name in names:
+        if name == "null" and value is None:
+            return True
+        if name == "string" and isinstance(value, str):
+            return True
+        if name == "boolean" and isinstance(value, bool):
+            return True
+        if name == "integer" and isinstance(value, int) and not isinstance(value, bool):
+            return True
+        if name == "number" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            return True
+        if name == "object" and isinstance(value, dict):
+            return True
+        if name == "array" and isinstance(value, list):
+            return True
+    return False
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -23,7 +23,10 @@ Deferred work, including backup encryption and the Telegram placeholder guards i
 Redeploy from this repo after a code change (leave the unit stopped if a secret still starts with `CHANGE_ME`):
 
 ```bash
-install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py stage_executor.py backfill_artifact.py /srv/factory/
+install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py stage_executor.py backfill_artifact.py product_tracker.py pricing_db.py /srv/factory/
+mkdir -p /srv/factory/schema /srv/factory/repos
+install -o hermes -g hermes -m 0644 schema/PRODUCT_STATE_SCHEMA.yaml /srv/factory/schema/PRODUCT_STATE_SCHEMA.yaml
+chown hermes:hermes /srv/factory/schema /srv/factory/repos
 systemctl enable --now factory-runner.service
 ```
 
@@ -52,6 +55,9 @@ systemctl enable --now factory-runner.service
 | `GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS` | Optional. Default `32768`. Output token budget for Gemini calls that use Google Search grounding. Thinking and search count against this budget. Calls without search stay at `4096`. Allowed range is `1` to `65536`. |
 | `ARTIFACTS_DIR` | Optional. Default is an `artifacts` folder beside `STATE_DB_PATH`. |
 | `ARTIFACTS_PUBLIC_URL` | Optional tailnet URL for `/artifacts`, e.g. `https://thetick.tail68a304.ts.net:8443/artifacts`. Empty or `CHANGE_ME` omits the card link. `ARTIFACTS_BASE_URL` is an alias. |
+| `PRODUCT_REPOS_DIR` | Optional. When set, card moves and stage runs update a per-product Git working copy under this directory. Default CLI root is `/srv/factory/repos`. Empty leaves tracking off. |
+| `PRODUCT_GIT_SYNC` | Optional. Default `false`. When `true`, the product tracker pushes after each local commit. A failed push keeps the local commit and sets `pending_push: true`. |
+| `PRODUCT_REPO_MAP` | Optional JSON object or `task:slug` pairs that map a Vikunja task id or identifier to a product slug. |
 | `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Code default `127.0.0.1` and `8001`. On `thetick`, `.env` sets `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. The csf rule is `tcp|in|d=8001|s=172.18.0.0/16` (Docker bridge only). |
 
 Webhook results: missing signature or unusable secret -> **401**; signature present but wrong -> **403**; verified event -> **202** (duplicates and `hermes-bot` included). `GET /healthz` returns `{"status":"ok","service":"factory_runner"}`.
