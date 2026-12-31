@@ -3,8 +3,8 @@ version: "2.2.0"
 sync_mode: "one_way_git_to_vikunja"
 pre_effort_utc: "2026-12-31T22:06:00Z"
 pre_effort_sha: "b5a6296683b2851516902d49241467a7c3505896"
-post_effort_utc: "2026-12-31T21:50:30Z"
-post_effort_sha: "d20cddb30d79028ca2e5e99460e7ffe6de691b4f"
+post_effort_utc: "2026-12-31T22:09:30Z"
+post_effort_sha: "4cb6823d815e9e9c973b63b761a170361b638a82"
 
 recovery_flags:
   high_risk: false
