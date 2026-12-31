@@ -91,3 +91,9 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/6 for 
 Opened pull request https://github.com/davea0511/ai-software-factory/pull/7 for David's review (not merged). Raised `generationConfig.maxOutputTokens` for Gemini calls that use Google Search grounding from `4096` to `32768`. Track A Stage 02 had failed with `Gemini returned no text` because thinking and search used about 5,051 tokens before any write-up. Calls without search stay at `4096`. Optional `/srv/factory/.env` knob: `GEMINI_WEB_SEARCH_MAX_OUTPUT_TOKENS` (default `32768`, allowed `1` to `65536`). After deploy, restart `factory-runner.service` and rerun the failed discovery stage.
 
 `python3 -m unittest discover -s tests -v`: 71 tests passed.
+
+## 2026-12-31 (MT) — Product tracker, Data Dictionary, and Stage 02 pricing analysis
+
+Opened pull request https://github.com/davea0511/ai-software-factory/pull/8 for David's review (not merged). Each product can now keep a Git-synced working copy with `PROJECT_STATE.yaml`, `ACTIVITY_LOG.md`, `STATUS.md`, `docs/PRD.md`, discovery write-ups, and `data/pricing.db`. The canonical field list is in `schema/PRODUCT_STATE_SCHEMA.yaml` and `docs/DATA_DICTIONARY.md`. Pricing is stored as seven commerce scenario arrays: one-time, recurring, tiered, usage-based, hybrid, freemium or trial, and custom quote. Stage 02 now asks Gemini for a competitive pricing analysis with N, low, high, mean, median, optional segment splits, and up to five featured competitors. Optional `.env` knobs are `PRODUCT_REPOS_DIR`, `PRODUCT_GIT_SYNC`, and `PRODUCT_REPO_MAP`. Tracking stays off until a product repo directory or map is set. A failed GitHub push keeps the local commit and sets `pending_push: true`. After deploy, copy `product_tracker.py`, `pricing_db.py`, and the schema file, then restart `factory-runner.service`.
+
+`python3 -m unittest discover -s tests -v`: 92 tests passed.
