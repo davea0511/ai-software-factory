@@ -11,13 +11,14 @@ from gatekeeper import Settings
 from product_tracker import (
     ProductTracker,
     init_product,
+    load_factory_env,
     main,
     maybe_track_stage_event,
     tracking_configured,
     validate_product_state,
 )
 from stage_executor import StageJob, build_prompt
-from tests.support import git_subjects, temporary_env
+from tests.support import git_stdout, git_subjects, temporary_env
 
 
 PRICING_WRITEUP = """# IDEA-0011 — 02. Market & Competitor Wide Scan
@@ -141,9 +142,10 @@ class GitSyncTests(unittest.TestCase):
             path = init_product(slug="tool-library", name="Neighborhood tool library", repos_dir=tmp, git_sync=False)
             state = ProductTracker(path, git_sync=False).load_state()
             self.assertTrue(state["sync"]["pending_push"])
-            self.assertTrue(state["sync"]["last_commit_sha"])
+            self.assertIsNone(state["sync"]["last_commit_sha"])
             subjects = git_subjects(path)
-            self.assertTrue(any(item.startswith("product:") for item in subjects))
+            self.assertEqual(len(subjects), 1)
+            self.assertTrue(subjects[0].startswith("product:"))
 
     def test_push_failure_sets_pending_push_and_does_not_raise(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -163,8 +165,11 @@ class GitSyncTests(unittest.TestCase):
 
     def test_cli_init_and_sync(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            missing_env = str(Path(tmp) / "missing.env")
             code = main(
                 [
+                    "--env-file",
+                    missing_env,
                     "--repos-dir",
                     tmp,
                     "init",
@@ -176,9 +181,9 @@ class GitSyncTests(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertTrue((Path(tmp) / "cli-product" / "PROJECT_STATE.yaml").is_file())
-            code = main(["--repos-dir", tmp, "record-action", "--slug", "cli-product", "--action", "note", "--detail", "ok"])
+            code = main(["--env-file", missing_env, "--repos-dir", tmp, "record-action", "--slug", "cli-product", "--action", "note", "--detail", "ok"])
             self.assertEqual(code, 0)
-            code = main(["--repos-dir", tmp, "sync", "--slug", "cli-product"])
+            code = main(["--env-file", missing_env, "--repos-dir", tmp, "sync", "--slug", "cli-product"])
             self.assertEqual(code, 0)
 
 
@@ -231,6 +236,10 @@ class TrackerWiringTests(unittest.TestCase):
         self.assertIn("highest-priced competitor", prompt)
         self.assertIn("lowest-priced competitor", prompt)
         self.assertIn("estimated market cap", prompt)
+        self.assertIn("estimated revenue", prompt)
+        self.assertIn("employee count", prompt)
+        self.assertIn("size unknown", prompt)
+        self.assertIn("Never mix one-time", prompt)
         self.assertIn("pricing_data", prompt)
         self.assertIn("```json pricing_data", prompt)
         prd = build_prompt(
@@ -238,6 +247,77 @@ class TrackerWiringTests(unittest.TestCase):
             [],
         )
         self.assertNotIn("```json pricing_data", prd)
+
+
+class TrackerBugfixTests(unittest.TestCase):
+    def test_cli_loads_env_file_without_overriding_existing_vars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "factory.env"
+            env_file.write_text(
+                "PRODUCT_REPOS_DIR=" + tmp + "\nPRODUCT_GIT_SYNC=true\nKEEP_ME=from-file\n",
+                encoding="utf-8",
+            )
+            with temporary_env(PRODUCT_REPOS_DIR=None, PRODUCT_GIT_SYNC=None, KEEP_ME="already-set"):
+                loaded = load_factory_env(env_file)
+                self.assertEqual(loaded, env_file)
+                self.assertEqual(__import__("os").environ["PRODUCT_REPOS_DIR"], tmp)
+                self.assertEqual(__import__("os").environ["PRODUCT_GIT_SYNC"], "true")
+                self.assertEqual(__import__("os").environ["KEEP_ME"], "already-set")
+                code = main(
+                    [
+                        "--env-file",
+                        str(env_file),
+                        "init",
+                        "--slug",
+                        "env-product",
+                        "--name",
+                        "Env Product",
+                    ]
+                )
+                self.assertEqual(code, 0)
+                self.assertTrue((Path(tmp) / "env-product" / "PROJECT_STATE.yaml").is_file())
+
+    def test_successful_push_leaves_head_equal_to_origin_and_clean_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "remote.git"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True, text=True)
+            path = init_product(slug="tool-library", name="Neighborhood tool library", repos_dir=tmp, git_sync=False)
+            subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=path, check=True, capture_output=True, text=True)
+            tracker = ProductTracker(path, git_sync=True)
+            state = tracker.record_action("note", "ready to push")
+            self.assertFalse(state["sync"]["pending_push"])
+            self.assertTrue(state["sync"]["last_synced_at"])
+            local = git_stdout(path, "rev-parse", "HEAD")
+            remote_head = git_stdout(path, "rev-parse", "origin/main")
+            self.assertEqual(local, remote_head)
+            status = subprocess.run(["git", "status", "--porcelain"], cwd=path, check=True, capture_output=True, text=True)
+            self.assertEqual(status.stdout.strip(), "")
+            self.assertEqual(state["sync"]["last_commit_sha"], git_stdout(path, "rev-parse", "HEAD~1"))
+            self.assertNotEqual(state["sync"]["last_commit_sha"], local)
+
+    def test_one_commit_per_action_and_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = init_product(slug="tool-library", name="Neighborhood tool library", repos_dir=tmp, git_sync=False)
+            tracker = ProductTracker(path, git_sync=False)
+            before = len(git_subjects(path))
+            tracker.record_action("prd_updated", "rewrote the problem statement")
+            self.assertEqual(len(git_subjects(path)), before + 1)
+            artifacts = Path(tmp) / "artifacts"
+            artifacts.mkdir()
+            (artifacts / "02.md").write_text(PRICING_WRITEUP, encoding="utf-8")
+            from product_tracker import backfill_product
+
+            backfill_product(slug="tool-library", artifacts_dir=artifacts, identifier="IDEA-0011", repos_dir=tmp, git_sync=False)
+            self.assertEqual(len(git_subjects(path)), before + 2)
+
+    def test_activity_log_does_not_append_the_same_pricing_event_twice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = init_product(slug="tool-library", name="Neighborhood tool library", repos_dir=tmp, git_sync=False)
+            tracker = ProductTracker(path, git_sync=False)
+            tracker.ingest_stage_pricing(PRICING_WRITEUP)
+            tracker.ingest_stage_pricing(PRICING_WRITEUP)
+            log = (path / "ACTIVITY_LOG.md").read_text(encoding="utf-8")
+            self.assertEqual(log.count("ingested 1 competitors and 1 scenarios"), 1)
 
 
 if __name__ == "__main__":

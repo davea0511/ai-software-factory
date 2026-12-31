@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import statistics
 from dataclasses import dataclass, field
@@ -28,6 +29,22 @@ SCENARIO_TYPES = (
     "custom_quote",
 )
 
+# Each basis is its own distribution. Never mix these in one low/high/mean/median.
+PRICING_BASES = (
+    "one_time",
+    "recurring_monthly",
+    "usage_based",
+    "hybrid",
+    "custom_quote",
+)
+BASIS_LABELS = {
+    "one_time": "One-time prices",
+    "recurring_monthly": "Recurring monthly prices",
+    "usage_based": "Usage-based prices",
+    "hybrid": "Hybrid prices",
+    "custom_quote": "Custom quote starting prices",
+}
+
 # Split the report by segment when within-group spread is at least this much
 # tighter than the combined pool. 0.80 means "20 percent tighter".
 TIGHTNESS_RATIO = 0.80
@@ -44,6 +61,9 @@ CREATE TABLE IF NOT EXISTS competitors (
     product_summary TEXT NOT NULL DEFAULT '',
     value_proposition TEXT NOT NULL DEFAULT '',
     estimated_market_cap TEXT NOT NULL DEFAULT '',
+    estimated_revenue TEXT NOT NULL DEFAULT '',
+    employee_count INTEGER,
+    funding TEXT NOT NULL DEFAULT '',
     target_customer TEXT NOT NULL DEFAULT '',
     is_top_3_largest INTEGER NOT NULL DEFAULT 0,
     size_rank INTEGER,
@@ -128,6 +148,7 @@ class FeaturedCompetitor:
     website_url: str = ""
     segment_group: str = ""
     size_rank: int | None = None
+    price_basis: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +156,7 @@ class FeaturedCompetitor:
             "name": self.name,
             "reasons": list(self.reasons),
             "price_usd": self.price_usd,
+            "price_basis": self.price_basis,
             "executive_summary": self.executive_summary,
             "product_summary": self.product_summary,
             "value_proposition": self.value_proposition,
@@ -169,14 +191,20 @@ class CompetitiveAnalysis:
     segmented: bool
     segments: list[SegmentAnalysis]
     tightness: dict[str, Any]
+    stats_by_basis: dict[str, PriceStats] = field(default_factory=dict)
+    size_unknown: bool = False
+    primary_basis: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "stats": self.stats.as_dict(),
+            "stats_by_basis": {key: value.as_dict() for key, value in self.stats_by_basis.items()},
             "featured": [item.as_dict() for item in self.featured],
             "segmented": self.segmented,
             "segments": [item.as_dict() for item in self.segments],
             "tightness": self.tightness,
+            "size_unknown": self.size_unknown,
+            "primary_basis": self.primary_basis,
         }
 
 
@@ -199,7 +227,23 @@ class PricingDatabase:
     def init(self) -> None:
         conn = self.connect()
         conn.executescript(SCHEMA)
+        self._ensure_competitor_columns()
         conn.commit()
+
+    def _ensure_competitor_columns(self) -> None:
+        """Add size-signal columns to databases created by the first tracker release."""
+        existing = {
+            str(row[1])
+            for row in self.connect().execute("PRAGMA table_info(competitors)")
+        }
+        extras = {
+            "estimated_revenue": "TEXT NOT NULL DEFAULT ''",
+            "employee_count": "INTEGER",
+            "funding": "TEXT NOT NULL DEFAULT ''",
+        }
+        for name, decl in extras.items():
+            if name not in existing:
+                self.connect().execute(f"ALTER TABLE competitors ADD COLUMN {name} {decl}")
 
     def close(self) -> None:
         if self._conn is not None:
@@ -238,6 +282,9 @@ class PricingDatabase:
             _text(payload.get("product_summary")),
             _text(payload.get("value_proposition")),
             _text(payload.get("estimated_market_cap")),
+            _text(payload.get("estimated_revenue")),
+            _optional_int(payload.get("employee_count")),
+            _text(payload.get("funding")),
             _text(payload.get("target_customer")),
             1 if _truthy(payload.get("is_top_3_largest")) else 0,
             _optional_int(payload.get("size_rank")),
@@ -249,9 +296,9 @@ class PricingDatabase:
                 """
                 INSERT INTO competitors (
                     name, website_url, segment_group, executive_summary, product_summary,
-                    value_proposition, estimated_market_cap, target_customer,
-                    is_top_3_largest, size_rank, source_url, scraped_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    value_proposition, estimated_market_cap, estimated_revenue, employee_count,
+                    funding, target_customer, is_top_3_largest, size_rank, source_url, scraped_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )
@@ -263,6 +310,7 @@ class PricingDatabase:
             UPDATE competitors SET
                 name = ?, website_url = ?, segment_group = ?, executive_summary = ?,
                 product_summary = ?, value_proposition = ?, estimated_market_cap = ?,
+                estimated_revenue = ?, employee_count = ?, funding = ?,
                 target_customer = ?, is_top_3_largest = ?, size_rank = ?,
                 source_url = ?, scraped_at = ?
             WHERE id = ?
@@ -365,20 +413,16 @@ class PricingDatabase:
         return {"competitors": competitor_count, "scenarios": scenario_count}
 
     def mark_top_three(self) -> None:
-        """Fill ``is_top_3_largest`` from ``size_rank`` when ranks are present."""
+        """Fill ``is_top_3_largest`` only when a real size signal is present."""
         conn = self.connect()
-        ranked = list(
-            conn.execute(
-                """
-                SELECT id, size_rank FROM competitors
-                WHERE size_rank IS NOT NULL
-                ORDER BY size_rank ASC, name ASC
-                """
-            )
-        )
-        if not ranked:
-            return
-        top_ids = {int(row["id"]) for row in ranked[:3]}
+        scored = []
+        for row in self.list_competitors():
+            score = competitor_size_score(row)
+            if score is None:
+                continue
+            scored.append((score, int(row["id"])))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        top_ids = {competitor_id for _score, competitor_id in scored[:3]}
         for row in conn.execute("SELECT id FROM competitors"):
             flag = 1 if int(row["id"]) in top_ids else 0
             conn.execute(
@@ -400,12 +444,16 @@ class PricingDatabase:
             )
         )
 
-    def competitor_price_map(self) -> dict[int, float]:
-        """One comparable USD price per competitor: the lowest paid offer."""
+    def competitor_price_map(self, basis: str | None = None) -> dict[int, float]:
+        """One comparable USD price per competitor for a single pricing basis."""
         prices: dict[int, float] = {}
+        wanted_basis = basis or self.primary_basis()
         for row in self.list_scenarios():
             amount = row["normalized_amount_usd"]
             if amount is None:
+                continue
+            row_basis = scenario_basis(row["scenario_type"], row["billing_interval"])
+            if wanted_basis and row_basis != wanted_basis:
                 continue
             competitor_id = int(row["competitor_id"])
             value = float(amount)
@@ -414,26 +462,49 @@ class PricingDatabase:
                 prices[competitor_id] = value
         return prices
 
-    def compute_stats(self, competitor_ids: Iterable[int] | None = None) -> PriceStats:
+    def primary_basis(self) -> str:
+        counts = {basis: 0 for basis in PRICING_BASES}
+        for row in self.list_scenarios():
+            basis = scenario_basis(row["scenario_type"], row["billing_interval"])
+            if basis in counts and row["normalized_amount_usd"] is not None:
+                counts[basis] += 1
+        ranked = sorted(PRICING_BASES, key=lambda basis: (-counts[basis], PRICING_BASES.index(basis)))
+        return ranked[0] if counts[ranked[0]] else ""
+
+    def compute_stats(
+        self,
+        competitor_ids: Iterable[int] | None = None,
+        *,
+        basis: str | None = None,
+    ) -> PriceStats:
         competitors = self.list_competitors()
         if competitor_ids is not None:
             wanted = {int(item) for item in competitor_ids}
             competitors = [row for row in competitors if int(row["id"]) in wanted]
-        prices = self.competitor_price_map()
+        prices = self.competitor_price_map(basis)
         values = [prices[int(row["id"])] for row in competitors if int(row["id"]) in prices]
         return stats_from_values(len(competitors), values)
 
-    def stats_by_segment(self) -> dict[str, PriceStats]:
+    def stats_by_basis(self, competitor_ids: Iterable[int] | None = None) -> dict[str, PriceStats]:
+        found: dict[str, PriceStats] = {}
+        for basis in PRICING_BASES:
+            stats = self.compute_stats(competitor_ids, basis=basis)
+            if stats.priced_count:
+                found[basis] = stats
+        return found
+
+    def stats_by_segment(self, basis: str | None = None) -> dict[str, PriceStats]:
         grouped: dict[str, list[int]] = {}
         for row in self.list_competitors():
             name = _text(row["segment_group"]) or "ungrouped"
             grouped.setdefault(name, []).append(int(row["id"]))
-        return {name: self.compute_stats(ids) for name, ids in grouped.items()}
+        return {name: self.compute_stats(ids, basis=basis) for name, ids in grouped.items()}
 
-    def should_split_by_segment(self) -> tuple[bool, dict[str, Any]]:
+    def should_split_by_segment(self, basis: str | None = None) -> tuple[bool, dict[str, Any]]:
         """Return whether segment groups have a meaningfully tighter price spread."""
-        overall = self.compute_stats()
-        by_segment = self.stats_by_segment()
+        wanted_basis = basis or self.primary_basis()
+        overall = self.compute_stats(basis=wanted_basis)
+        by_segment = self.stats_by_segment(wanted_basis)
         usable = {
             name: stats
             for name, stats in by_segment.items()
@@ -491,33 +562,19 @@ class PricingDatabase:
         prices = self.competitor_price_map()
         by_id = {int(row["id"]): row for row in competitors}
 
-        largest = sorted(
-            competitors,
-            key=lambda row: (
-                0 if row["is_top_3_largest"] else 1,
-                row["size_rank"] if row["size_rank"] is not None else 10_000,
-                _text(row["name"]).casefold(),
-            ),
-        )
-        largest_ids: list[int] = []
-        for row in largest:
-            if row["is_top_3_largest"] or (
-                row["size_rank"] is not None and int(row["size_rank"]) <= 3
-            ):
-                largest_ids.append(int(row["id"]))
-            if len(largest_ids) >= 3:
-                break
-        if len(largest_ids) < 3:
-            for row in largest:
-                competitor_id = int(row["id"])
-                if competitor_id not in largest_ids:
-                    largest_ids.append(competitor_id)
-                if len(largest_ids) >= 3:
-                    break
+        scored = []
+        for row in competitors:
+            score = competitor_size_score(row)
+            if score is None:
+                continue
+            scored.append((score, int(row["id"])))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        largest_ids = [competitor_id for _score, competitor_id in scored[:3]]
 
         priced = [(cid, prices[cid]) for cid in by_id if cid in prices]
-        high_id = max(priced, key=lambda item: (item[1], -item[0]))[0] if priced else None
-        low_id = min(priced, key=lambda item: (item[1], item[0]))[0] if priced else None
+        priced_sorted = sorted(priced, key=lambda item: (item[1], item[0]))
+        high_id = priced_sorted[-1][0] if priced_sorted else None
+        low_id = priced_sorted[0][0] if priced_sorted else None
 
         ordered: list[tuple[int, str]] = []
         seen: set[int] = set()
@@ -537,6 +594,15 @@ class PricingDatabase:
             add(competitor_id, "largest company")
         add(high_id, "highest price")
         add(low_id, "lowest price")
+        if not largest_ids:
+            for competitor_id, _price in reversed(priced_sorted):
+                add(competitor_id, "highest price")
+                if len(ordered) >= limit:
+                    break
+            for competitor_id, _price in priced_sorted:
+                add(competitor_id, "lowest price")
+                if len(ordered) >= limit:
+                    break
 
         featured: list[FeaturedCompetitor] = []
         for competitor_id, reason in ordered[:limit]:
@@ -547,6 +613,7 @@ class PricingDatabase:
                     name=_text(row["name"]),
                     reasons=[part.strip() for part in reason.split(",") if part.strip()],
                     price_usd=prices.get(competitor_id),
+                    price_basis=self.primary_basis(),
                     executive_summary=_text(row["executive_summary"]),
                     product_summary=_text(row["product_summary"]),
                     value_proposition=_text(row["value_proposition"]),
@@ -560,9 +627,12 @@ class PricingDatabase:
         return featured
 
     def analyze(self) -> CompetitiveAnalysis:
-        stats = self.compute_stats()
+        primary = self.primary_basis()
+        stats_by_basis = self.stats_by_basis()
+        stats = stats_by_basis.get(primary) or self.compute_stats(basis=primary)
         featured = self.select_featured_competitors()
-        segmented, tightness = self.should_split_by_segment()
+        segmented, tightness = self.should_split_by_segment(primary)
+        size_unknown = not any(competitor_size_score(row) is not None for row in self.list_competitors())
         segments: list[SegmentAnalysis] = []
         if segmented:
             grouped: dict[str, list[int]] = {}
@@ -574,7 +644,7 @@ class PricingDatabase:
                 segments.append(
                     SegmentAnalysis(
                         name=name,
-                        stats=self.compute_stats(ids),
+                        stats=self.compute_stats(ids, basis=primary),
                         featured=self.select_featured_competitors(ids),
                     )
                 )
@@ -584,6 +654,9 @@ class PricingDatabase:
             segmented=segmented,
             segments=segments,
             tightness=tightness,
+            stats_by_basis=stats_by_basis,
+            size_unknown=size_unknown,
+            primary_basis=primary,
         )
 
     def record_analysis_run(self, analysis: CompetitiveAnalysis | None = None) -> int:
@@ -610,16 +683,36 @@ class PricingDatabase:
             "## Competitive pricing analysis",
             "",
             f"Competitors analyzed (N): {snapshot.stats.count}",
-            f"Competitors with a comparable price: {snapshot.stats.priced_count}",
             "",
-            "Price distribution across all competitors:",
+            "Price distributions are split by pricing basis. One-time project prices "
+            "are never mixed with recurring monthly prices.",
             "",
-            _stats_table(snapshot.stats),
         ]
+        if snapshot.stats_by_basis:
+            for basis, stats in snapshot.stats_by_basis.items():
+                lines.extend(
+                    [
+                        f"### {BASIS_LABELS.get(basis, basis)}",
+                        "",
+                        f"Competitors with a comparable {BASIS_LABELS.get(basis, basis).lower()} (N): {stats.priced_count}",
+                        "",
+                        _stats_table(stats),
+                        "",
+                    ]
+                )
+        else:
+            lines.extend(["No comparable prices were available.", ""])
+        if snapshot.size_unknown:
+            lines.extend(
+                [
+                    "Company size is unknown for this scan. No competitor is labeled largest.",
+                    "Featured slots are filled with high-price and low-price competitors.",
+                    "",
+                ]
+            )
         if snapshot.segmented:
             lines.extend(
                 [
-                    "",
                     "Segment groups have a tighter price spread than the combined pool, "
                     "so the report splits them.",
                     "",
@@ -640,9 +733,65 @@ class PricingDatabase:
                 )
                 lines.extend(_featured_blocks(segment.featured))
         else:
-            lines.extend(["", "Featured competitors:", ""])
+            lines.extend(["Featured competitors:", ""])
             lines.extend(_featured_blocks(snapshot.featured))
         return "\n".join(lines).rstrip() + "\n"
+
+
+def scenario_basis(scenario_type: Any, billing_interval: Any = None) -> str:
+    kind = _text(scenario_type)
+    interval = _text(billing_interval)
+    if kind == "one_time":
+        return "one_time"
+    if kind in {"recurring", "freemium_or_trial"}:
+        return "recurring_monthly"
+    if kind == "tiered":
+        return "recurring_monthly" if interval else "one_time"
+    if kind in {"usage_based", "hybrid", "custom_quote"}:
+        return kind
+    return ""
+
+
+def competitor_size_score(row: Any) -> float | None:
+    """Return a larger-is-bigger score, or None when size is unknown."""
+    rank = _optional_int(_row_get(row, "size_rank"))
+    if rank is not None and rank > 0:
+        return 1_000_000.0 - float(rank)
+    for key in ("estimated_market_cap", "estimated_revenue", "funding"):
+        parsed = parse_size_number(_row_get(row, key))
+        if parsed is not None:
+            return parsed
+    employees = _optional_int(_row_get(row, "employee_count"))
+    if employees is not None and employees > 0:
+        return float(employees)
+    return None
+
+
+def parse_size_number(value: Any) -> float | None:
+    text = _text(value)
+    if not text:
+        return None
+    lowered = text.casefold()
+    if lowered in {"unknown", "n/a", "na", "none", "not recorded", "private"}:
+        return None
+    match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(trillion|billion|million|thousand|tn|bn|mn|m|b|k)?", lowered)
+    if not match:
+        return None
+    number = float(match.group(1))
+    unit = match.group(2) or ""
+    multipliers = {
+        "trillion": 1_000_000_000_000,
+        "tn": 1_000_000_000_000,
+        "billion": 1_000_000_000,
+        "bn": 1_000_000_000,
+        "b": 1_000_000_000,
+        "million": 1_000_000,
+        "mn": 1_000_000,
+        "m": 1_000_000,
+        "thousand": 1_000,
+        "k": 1_000,
+    }
+    return number * multipliers.get(unit, 1.0)
 
 
 def stats_from_values(count: int, values: list[float]) -> PriceStats:
@@ -780,7 +929,8 @@ def _featured_blocks(featured: list[FeaturedCompetitor]) -> list[str]:
                 f"#### {item.name}",
                 "",
                 f"- Why featured: {reasons}",
-                f"- Comparable price: {_money(item.price_usd)}",
+                f"- Comparable price: {_money(item.price_usd)}"
+                + (f" ({BASIS_LABELS.get(item.price_basis, item.price_basis)})" if item.price_basis else ""),
                 f"- Company: {item.executive_summary or 'Not recorded.'}",
                 f"- Product: {item.product_summary or 'Not recorded.'}",
                 f"- Value proposition: {item.value_proposition or 'Not recorded.'}",
@@ -865,6 +1015,15 @@ def _tiered_entry_price(scenario: dict[str, Any]) -> float | None:
     if interval:
         return _monthly_amount(amount, interval)
     return amount
+
+
+def _row_get(row: Any, key: str) -> Any:
+    if isinstance(row, dict):
+        return row.get(key)
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return None
 
 
 def _text(value: Any) -> str:

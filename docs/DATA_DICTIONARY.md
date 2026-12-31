@@ -4,7 +4,7 @@ This document matches `schema/PRODUCT_STATE_SCHEMA.yaml`. Use it when reading or
 
 The factory's own root `PROJECT_STATE.yaml` is a separate operations file. Product repos use the fields below.
 
-Schema version: `1.0.0`
+Schema version: `1.0.1`
 
 ## 1. Product identity
 
@@ -235,7 +235,7 @@ Each item:
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `last_synced_at` | UTC timestamp or null | Last successful GitHub push. |
-| `last_commit_sha` | string or null | Latest local commit SHA. |
+| `last_commit_sha` | string or null | SHA of the previous content commit when this file was written. A commit cannot store its own hash. After a successful sync, `git rev-parse HEAD` is the commit that was just pushed. |
 | `pending_push` | boolean | True when a local commit still needs to be pushed. |
 
 ## 10. Competitor pricing database (`data/pricing.db`)
@@ -254,8 +254,11 @@ Each product repo stores scraped competitor prices in SQLite.
 | `product_summary` | text | Competing product summary. |
 | `value_proposition` | text | Why a customer would pick this competitor. |
 | `estimated_market_cap` | text | Market cap or company size as text. |
+| `estimated_revenue` | text | Estimated revenue as text, used as a size signal when present. |
+| `employee_count` | integer or null | Employee count, used as a size signal when present. |
+| `funding` | text | Funding raised as text, used as a size signal when present. |
 | `target_customer` | text | Who they sell to. |
-| `is_top_3_largest` | integer | `1` when this is one of the three largest companies. |
+| `is_top_3_largest` | integer | `1` when this is one of the three largest companies and a size signal exists. |
 | `size_rank` | integer or null | `1` is the largest company. |
 | `source_url` | text | Source page. |
 | `scraped_at` | text | UTC scrape time. |
@@ -268,7 +271,7 @@ Each product repo stores scraped competitor prices in SQLite.
 | `competitor_id` | integer | Foreign key to `competitors.id`. |
 | `scenario_type` | text | One of the seven pricing model names. |
 | `label` | text | Offer name. |
-| `normalized_amount_usd` | real or null | Comparable USD number used for stats. |
+| `normalized_amount_usd` | real or null | Comparable USD number used for stats on one pricing basis only. Recurring prices are monthly. One-time prices stay one-time. |
 | `billing_interval` | text or null | Billing interval when the offer has one. |
 | `currency` | text | Original currency. |
 | `scenario_json` | text | Full structured scenario object as JSON. |
@@ -290,7 +293,8 @@ Each product repo stores scraped competitor prices in SQLite.
 For each product, the competitive pricing report shows:
 
 - `N`: total competitors used in the analysis
-- `low`, `high`, `mean`, and `median` of comparable prices
-- A segment-by-segment split when product-type or market-segment groups have a tighter price spread than the combined pool
-- Up to 5 featured competitors: the 3 largest companies, the highest-priced competitor, and the lowest-priced competitor, with duplicates removed
+- Separate `low`, `high`, `mean`, and `median` for each pricing basis: one-time, recurring monthly, usage-based, hybrid, and custom quote. Bases are never mixed in one distribution.
+- A segment-by-segment split when product-type or market-segment groups have a tighter price spread than the combined pool, still within one pricing basis
+- Up to 5 featured competitors: the 3 largest companies when size is known, plus the highest-priced competitor and the lowest-priced competitor, with duplicates removed
+- When no size signal is known (`size_rank`, market cap, revenue, employees, or funding), the report says size is unknown, does not label anyone largest, and fills featured slots with high-price and low-price competitors
 - For each featured competitor: name, company summary, product summary, value proposition, estimated market cap, target customer, and the actual price
