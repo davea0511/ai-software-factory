@@ -9,7 +9,7 @@ from pathlib import Path
 
 import yaml
 
-from pricing_db import PricingDatabase
+from competitor_db import PricingDatabase
 from product_tracker import ProductTracker, init_product, migrate_product_state, validate_product_state
 
 
@@ -74,7 +74,7 @@ class MigrationTests(unittest.TestCase):
             (path / "PROJECT_STATE.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
             state = ProductTracker(path, git_sync=False).load_state()
             self.assertEqual(state["status"], "on_hold")
-            self.assertEqual(state["schema_version"], "1.2.0")
+            self.assertEqual(state["schema_version"], "1.3.0")
             self.assertEqual(state["decisions"][0]["decision_id"], "dec-0001")
             self.assertEqual(state["decisions"][0]["choice"], "kill")
             self.assertEqual(state["decisions"][0]["reason"]["reason_text"], "no demand")
@@ -82,7 +82,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_legacy_pricing_db_keeps_rows_and_gains_new_columns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db_path = Path(tmp) / "pricing.db"
+            db_path = Path(tmp) / "competitor.db"
             conn = sqlite3.connect(db_path)
             conn.executescript(
                 """
@@ -141,7 +141,7 @@ class MigrationTests(unittest.TestCase):
 class ScanAndFeatureTests(unittest.TestCase):
     def test_rerun_keeps_the_previous_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             first = db.ingest_pricing_data({"competitors": [_competitor("Alpha", "large_well_known", 20)]})
             second = db.ingest_pricing_data({"competitors": [_competitor("Bravo", "smaller", 40)]})
@@ -152,7 +152,7 @@ class ScanAndFeatureTests(unittest.TestCase):
             self.assertEqual(total, 2)
             db.close()
 
-    def test_partial_coverage_counts_and_requisite_is_strictly_above_30(self) -> None:
+    def test_partial_coverage_counts_and_noteworthy_starts_at_30(self) -> None:
         competitors = [_competitor(name, "smaller", 10 + index) for index, name in enumerate(["A", "B", "C", "D"])]
         payload = {
             "competitors": competitors,
@@ -173,7 +173,7 @@ class ScanAndFeatureTests(unittest.TestCase):
             ],
         }
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             db.ingest_pricing_data(payload)
             features = {row["feature_key"]: row for row in db.list_features()}
@@ -181,20 +181,25 @@ class ScanAndFeatureTests(unittest.TestCase):
             self.assertEqual(booking["competitors_assessed"], 3)
             self.assertEqual(booking["competitors_with_feature"], 2)
             self.assertAlmostEqual(booking["prevalence_pct"], 66.67, places=1)
-            self.assertEqual(booking["requisite"], 1)
+            self.assertEqual(booking["noteworthy"], 1)
             reviews = features["reviews"]
-            self.assertEqual(reviews["requisite"], 0)
+            self.assertEqual(reviews["noteworthy"], 0)
             summary = db.feature_summary()
-            self.assertIn("Online booking", summary["our_missing_requisites"])
+            self.assertIn("Online booking", summary["our_offer_unmatched_noteworthy"])
             report = db.render_markdown_report()
             self.assertIn("Feature commonality", report)
             self.assertIn("Online booking", report)
+            self.assertIn("review whether to match, differentiate, or avoid", report)
+            self.assertNotIn("must", report.casefold())
             lines = " ".join(db.card_summary_lines())
-            self.assertIn("Requisite features", lines)
+            self.assertIn("Noteworthy features", lines)
+            self.assertIn("30%+ of competitors", lines)
+            self.assertIn("review whether to match, differentiate, or avoid", lines)
             self.assertIn("Online booking", lines)
+            self.assertNotIn("Our plan is missing", lines)
             db.close()
 
-    def test_exactly_30_percent_is_not_requisite(self) -> None:
+    def test_exactly_30_percent_is_noteworthy(self) -> None:
         competitors = [_competitor(f"C{index}", "smaller", 10) for index in range(10)]
         plan_features = []
         for index in range(10):
@@ -212,19 +217,20 @@ class ScanAndFeatureTests(unittest.TestCase):
             "plan_features": plan_features,
         }
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             db.ingest_pricing_data(payload)
             chat = db.list_features()[0]
             self.assertAlmostEqual(chat["prevalence_pct"], 30.0)
-            self.assertEqual(chat["requisite"], 0)
+            self.assertEqual(chat["noteworthy"], 1)
+            self.assertEqual(chat["commonality_class"], "noteworthy")
             db.close()
 
     def test_caps_drop_extra_competitors_and_report_tier_counts(self) -> None:
         competitors = [_competitor(f"L{index}", "large_well_known", 20) for index in range(3)]
         competitors += [_competitor(f"S{index}", "smaller", 15) for index in range(3)]
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             import os
 
@@ -240,6 +246,28 @@ class ScanAndFeatureTests(unittest.TestCase):
             self.assertEqual(counts["dropped"], 3)
             self.assertEqual(counts["competitors"], 3)
             db.close()
+
+
+class CompetitorRenameTests(unittest.TestCase):
+    def test_migrate_renames_pricing_db_with_git_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = init_product(slug="leanative-com", name="Leanative", repos_dir=tmp, git_sync=False)
+            current = path / "data" / "competitor.db"
+            legacy = path / "data" / "pricing.db"
+            if current.exists():
+                current.rename(legacy)
+            self.assertTrue(legacy.is_file())
+            tracker = ProductTracker(path, git_sync=False)
+            tracker.migrate()
+            self.assertTrue((path / "data" / "competitor.db").is_file())
+            self.assertFalse((path / "data" / "pricing.db").exists())
+            state = tracker.load_state()
+            self.assertEqual(state["schema_version"], "1.3.0")
+            self.assertIn("noteworthy_features", state["feature_summary"])
+            self.assertNotIn("requisite_features", state["feature_summary"])
+            tracker.migrate()
+            self.assertTrue((path / "data" / "competitor.db").is_file())
+            self.assertFalse((path / "data" / "pricing.db").exists())
 
 
 class StageOutputTests(unittest.TestCase):

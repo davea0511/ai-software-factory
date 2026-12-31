@@ -81,7 +81,7 @@ class ProductInitTests(unittest.TestCase):
             self.assertTrue((path / "STATUS.md").is_file())
             self.assertTrue((path / "docs" / "PRD.md").is_file())
             self.assertTrue((path / "docs" / "discovery" / ".gitkeep").is_file())
-            self.assertTrue((path / "data" / "pricing.db").is_file())
+            self.assertTrue((path / "data" / "competitor.db").is_file())
             tracker = ProductTracker(path, git_sync=False)
             state = tracker.load_state()
             self.assertEqual(validate_product_state(state), [])
@@ -221,7 +221,7 @@ class TrackerWiringTests(unittest.TestCase):
             )
             repo = Path(tmp) / "idea-0011"
             self.assertTrue((repo / "PROJECT_STATE.yaml").is_file())
-            self.assertTrue((repo / "data" / "pricing.db").is_file())
+            self.assertTrue((repo / "data" / "competitor.db").is_file())
             self.assertTrue((repo / "docs" / "discovery" / "02-competitive-pricing.md").is_file())
 
     def test_stage_02_prompt_asks_for_n_stats_featured_competitors_and_pricing_data(self) -> None:

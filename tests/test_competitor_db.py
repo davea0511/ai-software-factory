@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pricing_db import PricingDatabase, parse_pricing_data_block, stats_from_values
+from competitor_db import PricingDatabase, parse_pricing_data_block, stats_from_values
 
 
 def competitor(
@@ -72,7 +72,7 @@ class PricingStatsTests(unittest.TestCase):
             ]
         }
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             counts = db.ingest_pricing_data(payload)
             self.assertEqual(counts["competitors"], 6)
@@ -109,7 +109,7 @@ class PricingStatsTests(unittest.TestCase):
             ]
         }
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             db.ingest_pricing_data(payload)
             featured = db.select_featured_competitors()
@@ -136,7 +136,7 @@ class SegmentSplitTests(unittest.TestCase):
             ]
         }
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             db.ingest_pricing_data(payload)
             split, detail = db.should_split_by_segment()
@@ -165,7 +165,7 @@ class SegmentSplitTests(unittest.TestCase):
             ]
         }
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             db.ingest_pricing_data(payload)
             split, detail = db.should_split_by_segment()
@@ -215,7 +215,7 @@ class PricingBasisAndSizeTests(unittest.TestCase):
             ]
         }
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             db.ingest_pricing_data(payload)
             monthly = db.compute_stats(basis="recurring_monthly")
@@ -256,7 +256,7 @@ class PricingBasisAndSizeTests(unittest.TestCase):
             ]
         }
         with tempfile.TemporaryDirectory() as tmp:
-            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db = PricingDatabase(Path(tmp) / "competitor.db")
             db.init()
             db.ingest_pricing_data(payload)
             analysis = db.analyze()

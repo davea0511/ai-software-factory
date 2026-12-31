@@ -2,7 +2,7 @@
 
 Each product gets a local working copy with ``PROJECT_STATE.yaml``,
 ``ACTIVITY_LOG.md``, ``STATUS.md``, ``docs/PRD.md``, ``docs/discovery/``,
-and ``data/pricing.db``. Every recorded action updates those files, commits
+and ``data/competitor.db``. Every recorded action updates those files, commits
 locally, and pushes to GitHub only when ``PRODUCT_GIT_SYNC=true``. A failed
 or disabled push never crashes a stage run: the local commit stays, and
 ``sync.pending_push`` is set so a later ``sync`` can retry.
@@ -28,11 +28,11 @@ from typing import Any
 import yaml
 
 from gatekeeper import HUMAN_GATES, TRACKS, is_placeholder
-from pricing_db import PricingDatabase, default_pricing_db_path, parse_pricing_data_block
+from competitor_db import PricingDatabase, default_competitor_db_path, parse_pricing_data_block
 
 logger = logging.getLogger("product_tracker")
 
-SCHEMA_VERSION = "1.2.0"
+SCHEMA_VERSION = "1.3.0"
 DEFAULT_REPOS_DIR = "/srv/factory/repos"
 DEFAULT_ENV_FILE = "/srv/factory/.env"
 DEFAULT_OWNER = "David Austin"
@@ -347,11 +347,10 @@ def default_product_state(
         "icp": {"name": "", "description": "", "segment_label": "", "decided_at": None},
         "feature_summary": {
             "feature_count": 0,
-            "requisite_features": [],
+            "noteworthy_features": [],
             "white_space_features": [],
-            "table_stakes_features": [],
-            "our_gaps": [],
-            "our_missing_requisites": [],
+            "widespread_features": [],
+            "our_offer_unmatched_noteworthy": [],
             "our_advantages": [],
             "scan_id": None,
             "large_competitor_count": 0,
@@ -482,6 +481,24 @@ def migrate_product_state(state: dict[str, Any]) -> dict[str, Any]:
             if isinstance(item, dict):
                 item.setdefault("raised_at", None)
                 item.setdefault("owner", "")
+    summary = migrated.get("feature_summary")
+    if isinstance(summary, dict):
+        if "noteworthy_features" not in summary and "requisite_features" in summary:
+            summary["noteworthy_features"] = summary.get("requisite_features") or []
+        if "widespread_features" not in summary and "table_stakes_features" in summary:
+            summary["widespread_features"] = summary.get("table_stakes_features") or []
+        if "our_offer_unmatched_noteworthy" not in summary:
+            summary["our_offer_unmatched_noteworthy"] = (
+                summary.get("our_missing_requisites") or summary.get("our_gaps") or []
+            )
+        for legacy in (
+            "requisite_features",
+            "table_stakes_features",
+            "our_gaps",
+            "our_missing_requisites",
+        ):
+            summary.pop(legacy, None)
+        migrated["feature_summary"] = summary
     scenarios = migrated.get("pricing_scenarios")
     if isinstance(scenarios, dict):
         for rows in scenarios.values():
@@ -639,8 +656,12 @@ class ProductTracker:
         return self.repo / "STATUS.md"
 
     @property
+    def competitor_path(self) -> Path:
+        return default_competitor_db_path(self.repo)
+
+    @property
     def pricing_path(self) -> Path:
-        return default_pricing_db_path(self.repo)
+        return self.competitor_path
 
     def load_state(self) -> dict[str, Any]:
         if not self.state_path.is_file():
@@ -991,6 +1012,41 @@ class ProductTracker:
         if isinstance(runs, list):
             runs.append(run)
 
+    def rename_competitor_database(self) -> bool:
+        """Rename data/pricing.db to data/competitor.db, keeping Git history."""
+        legacy = self.repo / "data" / "pricing.db"
+        current = self.repo / "data" / "competitor.db"
+        if current.exists() or not legacy.exists():
+            return False
+        current.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_git()
+        moved = self._git("mv", "data/pricing.db", "data/competitor.db")
+        if moved.returncode != 0:
+            legacy.rename(current)
+        for suffix in ("-wal", "-shm"):
+            extra = self.repo / "data" / f"pricing.db{suffix}"
+            if extra.exists() and not (self.repo / "data" / f"competitor.db{suffix}").exists():
+                extra.rename(self.repo / "data" / f"competitor.db{suffix}")
+        return True
+
+    def migrate(self) -> dict[str, Any]:
+        """Upgrade state and the competitor database in place. Safe to run twice."""
+        renamed = self.rename_competitor_database()
+        state = self.load_state()
+        db = PricingDatabase(self.competitor_path)
+        try:
+            db.init()
+            if db.latest_scan_id() is not None:
+                db.compute_feature_prevalence()
+                state["feature_summary"] = db.feature_summary()
+        finally:
+            db.close()
+        detail = "schema 1.3.0"
+        if renamed:
+            detail += "; renamed data/pricing.db to data/competitor.db"
+        self.append_activity("migrate", detail, event_key="migrate:1.3.0")
+        return self.commit_and_sync("product: migrate schema 1.3.0", state)
+
     def sync(self) -> dict[str, Any]:
         state = self.load_state()
         self._ensure_git()
@@ -1288,7 +1344,7 @@ def main(argv: list[str] | None = None) -> int:
     sync_parser = sub.add_parser("sync", help="Retry a pending GitHub push")
     sync_parser.add_argument("--slug", required=True)
 
-    migrate_parser = sub.add_parser("migrate", help="Upgrade PROJECT_STATE.yaml and pricing.db in place")
+    migrate_parser = sub.add_parser("migrate", help="Upgrade PROJECT_STATE.yaml and competitor.db in place")
     migrate_parser.add_argument("--slug", required=True)
 
     backfill_parser = sub.add_parser("backfill", help="Copy saved stage write-ups into the product repo")
@@ -1331,14 +1387,7 @@ def main(argv: list[str] | None = None) -> int:
                 track=args.track or None,
             )
         elif args.command == "migrate":
-            state = tracker.load_state()
-            db = PricingDatabase(tracker.pricing_path)
-            try:
-                db.init()
-            finally:
-                db.close()
-            tracker.append_activity("migrate", "schema 1.2.0", event_key="migrate:1.2.0")
-            tracker.commit_and_sync("product: migrate schema 1.2.0", state)
+            tracker.migrate()
         elif args.command == "record-decision":
             tracker.record_decision(
                 topic=args.topic,

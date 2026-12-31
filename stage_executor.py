@@ -949,9 +949,11 @@ def _stage_02_pricing_instructions() -> list[str]:
         "- Aim to collect up to COMPETITOR_LARGE_CAP large or well-known competitors first (default 20), then up to COMPETITOR_SMALL_CAP smaller competitors (default 20). Report counts per tier: large_well_known, smaller, unclassified.",
         "- Set competitor_tier to large_well_known, smaller, or unclassified, and give tier_basis.",
         "- Include a feature matrix: a features list and plan_features rows with coverage full, partial, none, or unknown. Partial counts as having the feature.",
+        "- A feature is noteworthy when 30 percent or more of assessed competitors offer it. Noteworthy does not mean required. Where evidence exists, note whether a noteworthy feature looks like it is growing or being phased out.",
+        "- A feature offered by 80 percent or more of assessed competitors is widespread. Treat widespread the same way: review whether to match, differentiate, or avoid. Do not call these requirements or gaps that must be filled.",
         "- For each competitor, collect size signals when they are public: estimated revenue, employee count, funding, and market cap. If none of those are known, say size unknown and do not label anyone largest.",
         "- For each featured competitor include the company name, an executive summary of the company, the product, the value proposition, estimated market cap, and the target customer.",
-        "- After the write-up, add an optional fenced JSON block named pricing_data so the factory can store every scraped competitor in pricing.db.",
+        "- After the write-up, add an optional fenced JSON block named pricing_data so the factory can store every scraped competitor in competitor.db.",
         "- Use this fence exactly:",
         "```json pricing_data",
         "{",
@@ -1012,7 +1014,7 @@ def _exclusion_instructions() -> list[str]:
 
 
 def _post_pricing_card_summary(settings: Settings, vikunja: VikunjaClient | None, job: StageJob) -> None:
-    """List requisite features on the Stage 02 card, even when the gate is off."""
+    """List noteworthy features on the Stage 02 card, even when the gate is off."""
     if job.stage != "02. Market & Competitor Wide Scan" or vikunja is None or not vikunja.enabled:
         return
     if getattr(settings, "factory_decision_gate", False):
