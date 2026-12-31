@@ -106,6 +106,6 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/9 for 
 
 ## 2026-12-31 (MT) — End-of-phase decision gate
 
-Opened a stacked pull request on top of pull request 9 so each Track A stage can pause for David's decision. The selected Gemini model writes a gate memo. David comments `/gate deeper`, `/gate pivot`, `/gate proceed`, or `/gate terminate` on the Vikunja card. A pivot stays a proposal until `/gate approve-pivot`. The feature stays off unless `FACTORY_DECISION_GATE=true`. Card moves need the Vikunja permission `views_buckets_tasks_update`. The Track A webhook also needs `task.comment.created`.
+Opened pull request https://github.com/davea0511/ai-software-factory/pull/10, stacked on pull request 9, so each Track A stage can pause for David's decision. The selected Gemini model writes a gate memo. David comments `/gate deeper`, `/gate pivot`, `/gate proceed`, or `/gate terminate` on the Vikunja card. A pivot stays a proposal until `/gate approve-pivot`. The feature stays off unless `FACTORY_DECISION_GATE=true`. Card moves need the Vikunja permission `views_buckets_tasks_update`. The Track A webhook also needs `task.comment.created`.
 
 `python3 -m unittest discover -s tests -v`: 107 tests passed.
