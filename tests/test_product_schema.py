@@ -157,7 +157,7 @@ class ProductStateValidationTests(unittest.TestCase):
         state = default_product_state(slug="tool-library", name="Neighborhood tool library")
         self.assertEqual(validate_product_state(state), [])
         self.assertEqual(state["status"], "in_play")
-        self.assertEqual(state["schema_version"], "1.3.0")
+        self.assertEqual(state["schema_version"], "1.4.0")
         self.assertEqual(state["prd_path"], "docs/PRD.md")
         self.assertIn("02. Market & Competitor Wide Scan", state["stages"])
         self.assertEqual(state["stages"]["01. Raw Concept & Thesis"]["status"], "not_started")

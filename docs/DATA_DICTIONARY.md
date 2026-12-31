@@ -4,7 +4,7 @@ This document matches `schema/PRODUCT_STATE_SCHEMA.yaml`. Use it when reading or
 
 The factory's own root `PROJECT_STATE.yaml` is a separate operations file. Product repos use the fields below.
 
-Schema version: `1.3.0`
+Schema version: `1.4.0`
 
 New sections must be added to the schema on purpose. `productState` still allows extra top-level fields so a migration can land before every reader is updated.
 
@@ -343,9 +343,9 @@ Each product repo stores scraped competitor prices, the feature matrix, and valu
 
 ### 11.4 Feature matrix
 
-`features` stores the market feature list and computed commonality: `feature_key`, `name`, `description`, `category`, `weight`, `competitors_with_feature`, `competitors_assessed`, `prevalence_pct`, `prevalence_large_pct`, `prevalence_smaller_pct`, `noteworthy`, `commonality_class`, `trend_note`.
+`features` stores the market feature list and computed commonality: `feature_key`, `name`, `description`, `category`, `weight`, `competitors_with_feature`, `competitors_assessed`, `prevalence_pct`, `prevalence_large_pct`, `prevalence_smaller_pct`, `noteworthy`, `commonality_class`, `trend_note`, `trend`, `trend_evidence`, `trend_source`, `trend_checked_at`.
 
-Prevalence counts competitors, not plans. Partial coverage counts as having the feature. Unknown coverage is left out of the denominator. `noteworthy` is true when prevalence is at or above `FEATURE_NOTEWORTHY_THRESHOLD_PCT` (default 30). The old name `FEATURE_REQUISITE_THRESHOLD_PCT` is still read if the new name is unset. `widespread` starts at `FEATURE_WIDESPREAD_THRESHOLD_PCT` (default 80); `FEATURE_TABLE_STAKES_THRESHOLD_PCT` is the fallback. `white_space` is 0 percent. A common feature is not treated as required. The report asks David to review whether to match, differentiate, or avoid it. `trend_note` records whether the feature looks like it is growing or being phased out, when the scan has evidence.
+Prevalence counts competitors, not plans. Partial coverage counts as having the feature. Unknown coverage is left out of the denominator. `noteworthy` is true when prevalence is at or above `FEATURE_NOTEWORTHY_THRESHOLD_PCT` (default 30). The old name `FEATURE_REQUISITE_THRESHOLD_PCT` is still read if the new name is unset. `widespread` starts at `FEATURE_WIDESPREAD_THRESHOLD_PCT` (default 80); `FEATURE_TABLE_STAKES_THRESHOLD_PCT` is the fallback. `white_space` is 0 percent. A common feature is not treated as required. The report asks David to review whether to match, differentiate, or avoid it. `trend` is `Growing`, `Stable`, `Phasing out`, or `Unknown`. `trend_evidence` is a short note, and `trend_source` names Wayback, Google Trends, or Gemini. A checked trend is reused for 30 days so a rerun does not repeat the lookups.
 
 `plan_features` stores one row per plan and feature: `scenario_id`, `feature_id`, `coverage` (`full`, `partial`, `none`, `unknown`), `note`, `source_url`, `owner` (`competitor` or `ours`), `competitor_id`.
 
@@ -369,6 +369,7 @@ For each product, the competitive pricing report shows:
 - When no size signal is known (`size_rank`, market cap, revenue, employees, or funding), the report says size is unknown, does not label anyone largest, and fills featured slots with high-price and low-price competitors
 - For each featured competitor: name, company summary, product summary, value proposition, estimated market cap, target customer, and the actual price
 - Feature prevalence, noteworthy features, and widespread features, framed as items to review rather than requirements
+- A trend table for those features, and a competitor-by-feature matrix. In the matrix, `x` is full coverage and `(x)` is partial coverage. The bottom row is commonality percent.
 
 ## 13. In-place upgrade
 

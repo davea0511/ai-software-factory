@@ -32,7 +32,7 @@ from competitor_db import PricingDatabase, default_competitor_db_path, parse_pri
 
 logger = logging.getLogger("product_tracker")
 
-SCHEMA_VERSION = "1.3.0"
+SCHEMA_VERSION = "1.4.0"
 DEFAULT_REPOS_DIR = "/srv/factory/repos"
 DEFAULT_ENV_FILE = "/srv/factory/.env"
 DEFAULT_OWNER = "David Austin"
@@ -783,6 +783,7 @@ class ProductTracker:
         artifact_text: str | None = None,
         track: str | None = None,
         event_key: str | None = None,
+        gemini: Any = None,
     ) -> dict[str, Any]:
         if status not in STAGE_STATUS_VALUES:
             raise ProductTrackerError(f"unknown stage status: {status}")
@@ -820,7 +821,7 @@ class ProductTracker:
         if artifact_text:
             self.apply_stage_outputs(state, stage, artifact_text)
         if artifact_text and stage == "02. Market & Competitor Wide Scan":
-            counts = self.ingest_stage_pricing(artifact_text, event_key=event_key)
+            counts = self.ingest_stage_pricing(artifact_text, event_key=event_key, gemini=gemini)
             if counts:
                 self.refresh_pricing_summaries(state)
         self.append_activity("stage", f"{stage} {status}", event_key=event_key)
@@ -870,7 +871,13 @@ class ProductTracker:
         path.write_text(text, encoding="utf-8")
         return f"docs/discovery/{filename}"
 
-    def ingest_stage_pricing(self, artifact_text: str, *, event_key: str | None = None) -> dict[str, int] | None:
+    def ingest_stage_pricing(
+        self,
+        artifact_text: str,
+        *,
+        event_key: str | None = None,
+        gemini: Any = None,
+    ) -> dict[str, int] | None:
         payload = parse_pricing_data_block(artifact_text)
         if payload is None:
             return None
@@ -878,6 +885,9 @@ class ProductTracker:
         try:
             db.init()
             counts = db.ingest_pricing_data(payload, replace=False)
+            from feature_trends import analyze_feature_trends
+
+            analyze_feature_trends(db, gemini=gemini)
             analysis = db.analyze()
             db.record_analysis_run(analysis)
             report = db.render_markdown_report(analysis)
@@ -1044,8 +1054,8 @@ class ProductTracker:
         detail = "schema 1.3.0"
         if renamed:
             detail += "; renamed data/pricing.db to data/competitor.db"
-        self.append_activity("migrate", detail, event_key="migrate:1.3.0")
-        return self.commit_and_sync("product: migrate schema 1.3.0", state)
+        self.append_activity("migrate", detail, event_key="migrate:1.4.0")
+        return self.commit_and_sync("product: migrate schema 1.4.0", state)
 
     def sync(self) -> dict[str, Any]:
         state = self.load_state()
@@ -1237,6 +1247,7 @@ def maybe_track_stage_event(
     source_count: int = 0,
     settings: Any = None,
     event_key: str | None = None,
+    gemini: Any = None,
 ) -> None:
     """Record a stage start, success, or failure. Never raises to the caller."""
     try:
@@ -1259,6 +1270,7 @@ def maybe_track_stage_event(
             artifact_text=artifact_text,
             track=track,
             event_key=event_key,
+            gemini=gemini,
         )
     except Exception:
         logger.exception("product tracker stage update failed for task %s %s", task_id, stage)
