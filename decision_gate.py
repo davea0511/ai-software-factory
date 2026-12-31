@@ -1177,7 +1177,7 @@ def _pivot_options(value: Any) -> list[dict[str, Any]]:
 def _pricing_card_summary(tracker: ProductTracker, stage: str) -> str:
     if not stage.startswith("02."):
         return ""
-    from pricing_db import PricingDatabase
+    from competitor_db import PricingDatabase
 
     db = PricingDatabase(tracker.pricing_path)
     try:

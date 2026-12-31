@@ -1,10 +1,10 @@
 # Factory Data Dictionary
 
-This document matches `schema/PRODUCT_STATE_SCHEMA.yaml`. Use it when reading or writing a product `PROJECT_STATE.yaml`, a pricing scenario array, or a product `data/pricing.db` file.
+This document matches `schema/PRODUCT_STATE_SCHEMA.yaml`. Use it when reading or writing a product `PROJECT_STATE.yaml`, a pricing scenario array, or a product `data/competitor.db` file.
 
 The factory's own root `PROJECT_STATE.yaml` is a separate operations file. Product repos use the fields below.
 
-Schema version: `1.2.0`
+Schema version: `1.3.0`
 
 New sections must be added to the schema on purpose. `productState` still allows extra top-level fields so a migration can land before every reader is updated.
 
@@ -112,7 +112,7 @@ Stages 01 to 07 may end with a fenced `stage_outputs` JSON block. Python copies 
 
 ## 6. Pricing scenario arrays (`pricing_scenarios`)
 
-These arrays are our own planned prices. Competitor prices live in `data/pricing.db`.
+These arrays are our own planned prices. Competitor prices live in `data/competitor.db`.
 
 A product may fill more than one array. Empty arrays are valid. Shared optional fields may appear on every scenario type: `scenario_id`, `billing_unit`, `annual_price`, `annual_discount_pct`, `discounts`, `minimum_commitment_amount`, `minimum_quantity`, `add_ons`, `region`, `price_effective_from`, `price_effective_to`, `tax_included`, `features`, `is_estimated`, `source_url`, `observed_at`, and `plan_audience`.
 
@@ -270,8 +270,8 @@ Kill, deeper, pivot, and hold require a non-empty `reason_text`. The factory mod
 | `validation_experiments` | list | `experiment_id`, `hypothesis`, `method`, `success_metric`, `target_value`, `actual_value`, `result`, `run_at`. |
 | `approvals` | list | `approval_id`, `subject`, `subject_id`, `approved_by`, `approved_at`, `channel`, `notes`. |
 | `manual_steps_remaining` | list of strings | Factory steps still done by hand. |
-| `feature_summary` | object | Counts and lists computed from the feature matrix, including `requisite_features` and `our_missing_requisites`. |
-| `value_chain` | object | Short summary. Player rows live in `pricing.db`. |
+| `feature_summary` | object | Counts and lists computed from the feature matrix, including `noteworthy_features` and `widespread_features`. These are review lists, not requirements. |
+| `value_chain` | object | Short summary. Player rows live in `competitor.db`. |
 
 ## 10. Sync metadata (`sync`)
 
@@ -281,7 +281,7 @@ Kill, deeper, pivot, and hold require a non-empty `reason_text`. The factory mod
 | `last_commit_sha` | string or null | SHA of the previous content commit when this file was written. A commit cannot store its own hash. After a successful sync, `git rev-parse HEAD` is the commit that was just pushed. |
 | `pending_push` | boolean | True when a local commit still needs to be pushed. |
 
-## 11. Competitor pricing database (`data/pricing.db`)
+## 11. Competitor database (`data/competitor.db`)
 
 Each product repo stores scraped competitor prices, the feature matrix, and value-chain players in SQLite. A Stage 02 rerun adds a new `scan_id` and keeps earlier scans. Reports read the latest scan.
 
@@ -343,9 +343,9 @@ Each product repo stores scraped competitor prices, the feature matrix, and valu
 
 ### 11.4 Feature matrix
 
-`features` stores the market feature list and computed commonality: `feature_key`, `name`, `description`, `category`, `weight`, `competitors_with_feature`, `competitors_assessed`, `prevalence_pct`, `prevalence_large_pct`, `prevalence_smaller_pct`, `requisite`, `commonality_class`.
+`features` stores the market feature list and computed commonality: `feature_key`, `name`, `description`, `category`, `weight`, `competitors_with_feature`, `competitors_assessed`, `prevalence_pct`, `prevalence_large_pct`, `prevalence_smaller_pct`, `noteworthy`, `commonality_class`, `trend_note`.
 
-Prevalence counts competitors, not plans. Partial coverage counts as having the feature. Unknown coverage is left out of the denominator. `requisite` is true only when prevalence is strictly above `FEATURE_REQUISITE_THRESHOLD_PCT` (default 30). `table_stakes` starts at `FEATURE_TABLE_STAKES_THRESHOLD_PCT` (default 80). `white_space` is 0 percent. Manual feature importance is not stored.
+Prevalence counts competitors, not plans. Partial coverage counts as having the feature. Unknown coverage is left out of the denominator. `noteworthy` is true when prevalence is at or above `FEATURE_NOTEWORTHY_THRESHOLD_PCT` (default 30). The old name `FEATURE_REQUISITE_THRESHOLD_PCT` is still read if the new name is unset. `widespread` starts at `FEATURE_WIDESPREAD_THRESHOLD_PCT` (default 80); `FEATURE_TABLE_STAKES_THRESHOLD_PCT` is the fallback. `white_space` is 0 percent. A common feature is not treated as required. The report asks David to review whether to match, differentiate, or avoid it. `trend_note` records whether the feature looks like it is growing or being phased out, when the scan has evidence.
 
 `plan_features` stores one row per plan and feature: `scenario_id`, `feature_id`, `coverage` (`full`, `partial`, `none`, `unknown`), `note`, `source_url`, `owner` (`competitor` or `ours`), `competitor_id`.
 
@@ -368,7 +368,7 @@ For each product, the competitive pricing report shows:
 - Up to 5 featured competitors: the 3 largest companies when size is known, plus the highest-priced competitor and the lowest-priced competitor, with duplicates removed
 - When no size signal is known (`size_rank`, market cap, revenue, employees, or funding), the report says size is unknown, does not label anyone largest, and fills featured slots with high-price and low-price competitors
 - For each featured competitor: name, company summary, product summary, value proposition, estimated market cap, target customer, and the actual price
-- Feature prevalence, requisite features, and which requisite features our planned offer lacks
+- Feature prevalence, noteworthy features, and widespread features, framed as items to review rather than requirements
 
 ## 13. In-place upgrade
 
@@ -378,4 +378,4 @@ Existing product repos, including `leanative-com`, upgrade without data loss:
 python3 /srv/factory/product_tracker.py migrate --slug leanative-com
 ```
 
-That command rewrites old status values, decision ids, and reason objects, adds missing 1.2.0 sections, and adds new `pricing.db` columns and tables. Earlier competitor rows stay and receive a scan id.
+That command rewrites old status values, decision ids, reason objects, and feature-summary keys. It renames `data/pricing.db` to `data/competitor.db` with `git mv` so history is kept, adds new columns, and recomputes noteworthy flags. Earlier competitor rows stay. Running it again does not rename a second time or drop rows.

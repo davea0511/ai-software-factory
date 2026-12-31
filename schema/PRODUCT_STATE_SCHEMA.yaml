@@ -1,16 +1,16 @@
 # Canonical factory product-state schema.
 # JSON Schema draft-07, also usable as an OpenAPI components document.
-# Product PROJECT_STATE.yaml files, pricing scenario arrays, and pricing.db
+# Product PROJECT_STATE.yaml files, pricing scenario arrays, and competitor.db
 # tables are all described here. Keep this file as the source of truth.
-# Schema version 1.2.0.
+# Schema version 1.3.0.
 
 $schema: "http://json-schema.org/draft-07/schema#"
 $id: "https://leanative.local/schema/PRODUCT_STATE_SCHEMA.yaml"
 title: Factory Product State Schema
 description: >
   Canonical fields for a per-product PROJECT_STATE.yaml, the seven commerce
-  pricing scenario arrays, and the per-product SQLite pricing.db tables.
-  Schema version 1.2.0. New sections must be added to this file on purpose.
+  pricing scenario arrays, and the per-product SQLite competitor.db tables.
+  Schema version 1.3.0. New sections must be added to this file on purpose.
   productState allows extra top-level fields so a later migration can land
   before every reader is updated.
 
@@ -803,7 +803,7 @@ definitions:
 
   pricingScenarios:
     type: object
-    description: Our own planned prices. Competitor prices live in pricing.db.
+    description: Our own planned prices. Competitor prices live in competitor.db.
     additionalProperties: false
     required: [one_time, recurring, tiered, usage_based, hybrid, freemium_or_trial, custom_quote]
     properties:
@@ -1029,7 +1029,7 @@ definitions:
     properties:
       feature_count:
         type: integer
-      requisite_features:
+      noteworthy_features:
         type: array
         items:
           type: object
@@ -1037,15 +1037,11 @@ definitions:
         type: array
         items:
           type: string
-      table_stakes_features:
+      widespread_features:
         type: array
         items:
           type: string
-      our_gaps:
-        type: array
-        items:
-          type: string
-      our_missing_requisites:
+      our_offer_unmatched_noteworthy:
         type: array
         items:
           type: string
@@ -1427,7 +1423,7 @@ definitions:
 
   valueChainSummary:
     type: object
-    description: Short pointer. Player rows live in pricing.db.
+    description: Short pointer. Player rows live in competitor.db.
     additionalProperties: false
     properties:
       mapped_at:
@@ -1752,12 +1748,14 @@ definitions:
         type: [number, "null"]
       prevalence_smaller_pct:
         type: [number, "null"]
-      requisite:
+      noteworthy:
         type: integer
         enum: [0, 1]
       commonality_class:
         type: string
-        enum: [requisite, table_stakes, common, occasional, white_space]
+        enum: [noteworthy, widespread, common, occasional, white_space]
+      trend_note:
+        type: string
 
   pricingDbPlanFeature:
     type: object
@@ -1929,5 +1927,5 @@ properties:
     $ref: "#/definitions/productState"
   pricing_scenarios:
     $ref: "#/definitions/pricingScenarios"
-  pricing_db:
+  competitor_db:
     $ref: "#/definitions/pricingDb"

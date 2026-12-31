@@ -115,3 +115,9 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/10, st
 Pull request 9 was merged to main. Pull request 10 now targets main and adds schema 1.2.0. Product status is only `in_play`, `on_hold`, `killed`, or `launched`. Gate commands are `/gate deeper`, `/gate pivot`, `/gate approve-pivot`, `/gate reject-pivot`, `/gate proceed`, `/gate hold`, `/gate resume`, and `/gate kill`. Kill, deeper, pivot, and hold need a reason. Stage 02 keeps scan history, tiers competitors, and marks a feature requisite when more than 30 percent of assessed competitors offer it. Existing product repos upgrade with `product_tracker.py migrate`.
 
 `python3 -m unittest discover -s tests -v`: 117 tests passed.
+
+## 2026-12-31 (MT) — Noteworthy features and competitor database
+
+Opened a follow-up after pull request 10 merged. A feature is noteworthy when 30 percent or more of assessed competitors offer it. The report asks David to review whether to match, differentiate, or avoid it. The 80 percent tier is called widespread, with the same review framing. The product database file is `data/competitor.db`. `product_tracker.py migrate` renames an existing `data/pricing.db` with git history kept.
+
+`python3 -m unittest discover -s tests -v`: 118 tests passed.
