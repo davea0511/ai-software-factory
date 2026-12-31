@@ -91,13 +91,16 @@ STAGE_BRIEFS: dict[str, str] = {
         "and substitutes, public pricing when it is available, and the gaps a new "
         "entrant could occupy. Separate evidence from guesses. "
         "Collect structured competitor pricing and write a competitive pricing analysis "
-        "with N, low, high, mean, and median. Split the analysis by product-type or "
+        "with N, low, high, mean, and median separately for each pricing basis. "
+        "Never mix one-time project prices with recurring monthly prices. "
+        "Split the analysis by product-type or "
         "market-segment group when those groups have a tighter price spread than the "
         "combined pool. Show actual numbers for up to 5 featured competitors: the 3 "
-        "largest companies, the highest-priced competitor, and the lowest-priced "
-        "competitor. For each featured competitor include the company name, an executive "
+        "largest companies when size is known, the highest-priced competitor, and the "
+        "lowest-priced competitor. If size is unknown, say so and do not label anyone "
+        "largest. For each featured competitor include the company name, an executive "
         "summary of the company, the product, the value proposition, estimated market "
-        "cap, and the target customer."
+        "cap, estimated revenue, employee count, funding, and the target customer."
     ),
     "03. ICP & Pain-Point Validation": (
         "Define the ideal customer profile and the painful jobs-to-be-done. "
@@ -790,7 +793,7 @@ class StageWorker:
         if not self.gemini.configured:
             self._fail(run_id, job, "GEMINI_API_KEY is missing or still CHANGE_ME")
             return
-        _track_stage(self.settings, job, "running")
+        _track_stage(self.settings, job, "running", event_key=f"stage-run:{run_id}:running")
         use_search = web_search_enabled_for(job.stage, self.settings)
         prompt = build_prompt(job, prior, web_search=use_search)
         result = self.gemini.generate(prompt, web_search=use_search)
@@ -818,6 +821,7 @@ class StageWorker:
             summary=summary,
             artifact_text=artifact_text,
             source_count=len(result.sources),
+            event_key=f"stage-run:{run_id}:succeeded",
         )
         notes = publish_stage_writeup(
             self.vikunja,
@@ -862,7 +866,7 @@ class StageWorker:
                 error=error,
                 telegram_sent=telegram.sent,
             )
-        _track_stage(self.settings, job, "failed", summary=error)
+        _track_stage(self.settings, job, "failed", summary=error, event_key=f"stage-run:{run_id}:failed")
         logger.warning("stage failed task=%s stage=%s error=%s", job.task_id, job.stage, error)
 
     def _notify_success(
@@ -917,9 +921,11 @@ def _stage_02_pricing_instructions() -> list[str]:
         "",
         "Competitive pricing analysis requirements:",
         "- Report the total quantity of competitors analyzed as N.",
-        "- Quantify the price distribution with low, high, mean, and median.",
-        "- If competitors split into product-type or market-segment groups whose prices are tighter than the combined pool, show the same stats for each group.",
-        "- Show actual numbers for up to 5 featured competitors: the 3 largest companies, the highest-priced competitor, and the lowest-priced competitor. Deduplicate if one company is both large and high or low priced.",
+        "- Quantify the price distribution with low, high, mean, and median separately for each pricing basis.",
+        "- Never mix one-time prices with recurring monthly prices. Normalize recurring prices to a monthly amount. Keep usage-based, hybrid, and custom-quote prices in their own distributions.",
+        "- If competitors split into product-type or market-segment groups whose prices are tighter than the combined pool, show the same stats for each group, still within one pricing basis.",
+        "- Show actual numbers for up to 5 featured competitors: the 3 largest companies when size is known, the highest-priced competitor, and the lowest-priced competitor. Deduplicate if one company is both large and high or low priced.",
+        "- For each competitor, collect size signals when they are public: estimated revenue, employee count, funding, and market cap. If none of those are known, say size unknown and do not label anyone largest.",
         "- For each featured competitor include the company name, an executive summary of the company, the product, the value proposition, estimated market cap, and the target customer.",
         "- After the write-up, add an optional fenced JSON block named pricing_data so the factory can store every scraped competitor in pricing.db.",
         "- Use this fence exactly:",
@@ -934,6 +940,9 @@ def _stage_02_pricing_instructions() -> list[str]:
         '      "product_summary": "Short product summary.",',
         '      "value_proposition": "Why customers buy it.",',
         '      "estimated_market_cap": "Unknown or a USD estimate",',
+        '      "estimated_revenue": "Unknown or a USD estimate",',
+        '      "employee_count": null,',
+        '      "funding": "Unknown or a USD estimate",',
         '      "target_customer": "Who they sell to",',
         '      "size_rank": 1,',
         '      "is_top_3_largest": true,',
@@ -965,6 +974,7 @@ def _track_stage(
     summary: str = "",
     artifact_text: str | None = None,
     source_count: int = 0,
+    event_key: str | None = None,
 ) -> None:
     """Best-effort product tracking. A tracker failure never fails the stage."""
     try:
@@ -983,6 +993,7 @@ def _track_stage(
         artifact_text=artifact_text,
         source_count=source_count,
         settings=settings,
+        event_key=event_key,
     )
 
 

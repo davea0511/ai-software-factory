@@ -19,7 +19,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -33,8 +32,9 @@ from pricing_db import PricingDatabase, default_pricing_db_path, parse_pricing_d
 
 logger = logging.getLogger("product_tracker")
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.0.1"
 DEFAULT_REPOS_DIR = "/srv/factory/repos"
+DEFAULT_ENV_FILE = "/srv/factory/.env"
 DEFAULT_OWNER = "David Austin"
 DEFAULT_PRD_PATH = "docs/PRD.md"
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema" / "PRODUCT_STATE_SCHEMA.yaml"
@@ -85,6 +85,34 @@ def utc_now() -> str:
 def slugify(value: str) -> str:
     text = _SLUG.sub("-", (value or "").strip().lower()).strip("-")
     return text or "product"
+
+
+def load_factory_env(path: str | Path | None = None) -> Path | None:
+    """Load the factory env file without overriding variables already set.
+
+    The runner itself does not read ``.env``; systemd injects it. CLI commands
+    such as ``sync`` and ``backfill`` are often run by hand, so they load the
+    same file. Missing files are ignored. Secret values are never logged.
+    """
+    raw = str(path or os.environ.get("FACTORY_ENV_FILE") or DEFAULT_ENV_FILE).strip()
+    if not raw or is_placeholder(raw):
+        return None
+    env_path = Path(raw).expanduser()
+    if not env_path.is_file():
+        return None
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        logger.warning("could not read factory env file")
+        return None
+    for line in text.splitlines():
+        parsed = _parse_env_line(line)
+        if parsed is None:
+            continue
+        key, value = parsed
+        if key not in os.environ:
+            os.environ[key] = value
+    return env_path
 
 
 def repos_dir_from_env(override: str | None = None) -> Path:
@@ -357,9 +385,10 @@ def render_status_md(state: dict[str, Any]) -> str:
             "",
             "## Sync",
             "",
-            f"- Last commit: {sync.get('last_commit_sha') or 'none'}",
+            f"- Previous content commit: {sync.get('last_commit_sha') or 'none'}",
             f"- Last GitHub sync: {sync.get('last_synced_at') or 'none'}",
             f"- Pending push: {sync.get('pending_push')}",
+            "- Current HEAD is `git rev-parse HEAD`. A commit cannot store its own SHA.",
             "",
         ]
     )
@@ -413,13 +442,26 @@ class ProductTracker:
             encoding="utf-8",
         )
 
-    def append_activity(self, action: str, detail: str = "") -> None:
+    def append_activity(self, action: str, detail: str = "", *, event_key: str | None = None) -> None:
+        """Append one timestamped line.
+
+        Events without a key are always written, so a later rerun with the same
+        summary is kept. When an event key is present, skip only if that exact
+        key was already logged.
+        """
         stamp = utc_now()
-        line = f"- {stamp} | {action}"
+        payload = action.strip()
         if detail.strip():
-            line += f" | {detail.strip()}"
+            payload += f" | {detail.strip()}"
+        key = (event_key or "").strip()
+        if key:
+            payload += f" | key={key}"
+        line = f"- {stamp} | {payload}"
         if not self.activity_path.is_file():
             self.activity_path.write_text("# Activity log\n\n", encoding="utf-8")
+        existing = self.activity_path.read_text(encoding="utf-8")
+        if key and _activity_key_logged(existing, key):
+            return
         with self.activity_path.open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")
 
@@ -448,38 +490,39 @@ class ProductTracker:
             self.activity_path.write_text("# Activity log\n\n", encoding="utf-8")
 
     def commit_and_sync(self, message: str, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Write state, log, and STATUS.md, then make one commit for this action.
+
+        ``last_commit_sha`` stores the parent content commit. A commit cannot
+        contain its own hash. When Git sync is on, the pushed commit already
+        records ``pending_push: false``. If the push fails, one follow-up local
+        commit records ``pending_push: true``.
+        """
         current = state if state is not None else self.load_state()
-        current["updated_at"] = utc_now()
-        self.save_state(current)
-        self.render_status(current)
         self._ensure_git()
-        self._git_commit(message)
-        sha = self._git_stdout("rev-parse", "HEAD")
-        current["sync"]["last_commit_sha"] = sha
-        pushed = False
-        if self.git_sync:
-            pushed = self._git_push()
-            if pushed:
-                current["sync"]["pending_push"] = False
-                current["sync"]["last_synced_at"] = utc_now()
-            else:
-                current["sync"]["pending_push"] = True
-        else:
-            current["sync"]["pending_push"] = True
+        parent = self._git_stdout("rev-parse", "HEAD") if self._git_ok() else None
         current["updated_at"] = utc_now()
+        sync = current.setdefault("sync", {})
+        previous_synced_at = sync.get("last_synced_at")
+        sync["last_commit_sha"] = parent
+        if self.git_sync:
+            sync["pending_push"] = False
+            sync["last_synced_at"] = utc_now()
+        else:
+            sync["pending_push"] = True
         self.save_state(current)
         self.render_status(current)
-        # Record the SHA after the state file rewrite so STATUS.md stays current.
-        if self._has_uncommitted():
-            self._git_commit("product: record sync metadata")
+        self._git_commit(message)
+        if self.git_sync and not self._git_push():
+            current = self.load_state()
+            current["updated_at"] = utc_now()
+            current.setdefault("sync", {})
+            current["sync"]["pending_push"] = True
+            current["sync"]["last_synced_at"] = previous_synced_at
             current["sync"]["last_commit_sha"] = self._git_stdout("rev-parse", "HEAD")
             self.save_state(current)
             self.render_status(current)
-            if self._has_uncommitted():
-                self._git_commit("product: record sync metadata")
-                current["sync"]["last_commit_sha"] = self._git_stdout("rev-parse", "HEAD")
-                self.save_state(current)
-        return current
+            self._git_commit("product: record pending push")
+        return self.load_state()
 
     def record_action(self, action: str, detail: str = "", *, commit: bool = True) -> dict[str, Any]:
         state = self.load_state()
@@ -501,6 +544,7 @@ class ProductTracker:
         source_count: int = 0,
         artifact_text: str | None = None,
         track: str | None = None,
+        event_key: str | None = None,
     ) -> dict[str, Any]:
         if status not in STAGE_STATUS_VALUES:
             raise ProductTrackerError(f"unknown stage status: {status}")
@@ -532,8 +576,8 @@ class ProductTracker:
         elif status == "succeeded":
             state["blocked_on"] = None
         if artifact_text and stage == "02. Market & Competitor Wide Scan":
-            self.ingest_stage_pricing(artifact_text)
-        self.append_activity("stage", f"{stage} {status}")
+            self.ingest_stage_pricing(artifact_text, event_key=event_key)
+        self.append_activity("stage", f"{stage} {status}", event_key=event_key)
         return self.commit_and_sync(f"product: {stage} {status}", state)
 
     def record_decision(
@@ -574,7 +618,7 @@ class ProductTracker:
         path.write_text(text, encoding="utf-8")
         return f"docs/discovery/{filename}"
 
-    def ingest_stage_pricing(self, artifact_text: str) -> dict[str, int] | None:
+    def ingest_stage_pricing(self, artifact_text: str, *, event_key: str | None = None) -> dict[str, int] | None:
         payload = parse_pricing_data_block(artifact_text)
         if payload is None:
             return None
@@ -589,24 +633,18 @@ class ProductTracker:
             db.close()
         report_path = self.repo / "docs" / "discovery" / "02-competitive-pricing.md"
         report_path.write_text(report, encoding="utf-8")
+        pricing_key = f"pricing:{event_key}" if event_key else None
         self.append_activity(
             "pricing",
             f"ingested {counts['competitors']} competitors and {counts['scenarios']} scenarios",
+            event_key=pricing_key,
         )
         return counts
 
     def sync(self) -> dict[str, Any]:
         state = self.load_state()
         self._ensure_git()
-        if self.git_sync:
-            pushed = self._git_push()
-            state["sync"]["pending_push"] = not pushed
-            if pushed:
-                state["sync"]["last_synced_at"] = utc_now()
-        else:
-            state["sync"]["pending_push"] = True
-        state["sync"]["last_commit_sha"] = self._git_stdout("rev-parse", "HEAD") if self._git_ok() else None
-        self.append_activity("sync", "pushed" if not state["sync"]["pending_push"] else "pending_push")
+        self.append_activity("sync", "retry pending push")
         return self.commit_and_sync("product: sync", state)
 
     def _ensure_git(self) -> None:
@@ -786,6 +824,7 @@ def maybe_track_stage_event(
     artifact_text: str | None = None,
     source_count: int = 0,
     settings: Any = None,
+    event_key: str | None = None,
 ) -> None:
     """Record a stage start, success, or failure. Never raises to the caller."""
     try:
@@ -807,6 +846,7 @@ def maybe_track_stage_event(
             source_count=source_count,
             artifact_text=artifact_text,
             track=track,
+            event_key=event_key,
         )
     except Exception:
         logger.exception("product tracker stage update failed for task %s %s", task_id, stage)
@@ -848,6 +888,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="product_tracker")
     parser.add_argument("--repos-dir", default="", help="Override PRODUCT_REPOS_DIR")
     parser.add_argument("--git-sync", action="store_true", help="Push after local commits")
+    parser.add_argument(
+        "--env-file",
+        default="",
+        help="Factory env file. Default /srv/factory/.env. Existing environment variables win.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     init_parser = sub.add_parser("init", help="Create a product working copy")
@@ -894,6 +939,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    load_factory_env(args.env_file or None)
     repos_dir = args.repos_dir or None
     git_sync = True if args.git_sync else None
     try:
@@ -1029,6 +1075,37 @@ def _stage_from_artifact(path: Path, text: str) -> str:
 def _looks_like_git_url(value: str) -> bool:
     text = (value or "").strip()
     return text.startswith(("https://", "http://", "git@", "ssh://"))
+
+
+def _parse_env_line(line: str) -> tuple[str, str] | None:
+    text = line.strip()
+    if not text or text.startswith("#"):
+        return None
+    if text.startswith("export "):
+        text = text[7:].strip()
+    if "=" not in text:
+        return None
+    key, value = text.split("=", 1)
+    key = key.strip()
+    if not key or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        return None
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        value = value[1:-1]
+    return key, value
+
+
+def _activity_key_logged(existing: str, event_key: str) -> bool:
+    marker = f"key={event_key.strip()}"
+    if marker == "key=":
+        return False
+    for raw in existing.splitlines():
+        line = raw.strip()
+        if line.startswith("- ") and line.endswith(marker):
+            return True
+        if f" | {marker}" in line:
+            return True
+    return False
 
 
 def _env_flag(name: str, *, default: bool) -> bool:

@@ -176,6 +176,104 @@ class SegmentSplitTests(unittest.TestCase):
             db.close()
 
 
+class PricingBasisAndSizeTests(unittest.TestCase):
+    def test_one_time_and_recurring_prices_are_never_mixed(self) -> None:
+        payload = {
+            "competitors": [
+                {
+                    **competitor("MonthlyCo", price=99, size_rank=1, segment="saas", top3=True),
+                },
+                {
+                    "name": "ProjectCo",
+                    "website_url": "https://projectco.test",
+                    "segment_group": "agency",
+                    "executive_summary": "ProjectCo sells fixed projects.",
+                    "product_summary": "Project build",
+                    "value_proposition": "Done for you",
+                    "estimated_market_cap": "Unknown",
+                    "target_customer": "small libraries",
+                    "size_rank": 2,
+                    "source_url": "https://projectco.test/pricing",
+                    "pricing_scenarios": [
+                        {
+                            "scenario_type": "one_time",
+                            "label": "Project",
+                            "normalized_amount_usd": 13000,
+                            "currency": "USD",
+                            "scenario": {
+                                "label": "Project",
+                                "amount": 13000,
+                                "currency": "USD",
+                                "unit": "project",
+                                "scope_summary": "One build",
+                                "credit_or_refund_terms": "none",
+                                "features": [],
+                            },
+                        }
+                    ],
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db.init()
+            db.ingest_pricing_data(payload)
+            monthly = db.compute_stats(basis="recurring_monthly")
+            one_time = db.compute_stats(basis="one_time")
+            self.assertEqual(monthly.low, 99)
+            self.assertEqual(monthly.high, 99)
+            self.assertEqual(one_time.low, 13000)
+            self.assertEqual(one_time.high, 13000)
+            report = db.render_markdown_report()
+            self.assertIn("Recurring monthly prices", report)
+            self.assertIn("One-time prices", report)
+            self.assertIn("$99.00", report)
+            self.assertIn("$13,000.00", report)
+            self.assertNotIn("Price distribution across all competitors", report)
+            db.close()
+
+    def test_unknown_size_does_not_label_alphabetical_largest(self) -> None:
+        payload = {
+            "competitors": [
+                {
+                    **competitor("Zulu", price=80, size_rank=1, segment="smb"),
+                    "size_rank": None,
+                    "estimated_market_cap": "Unknown",
+                    "is_top_3_largest": False,
+                },
+                {
+                    **competitor("Alpha", price=10, size_rank=2, segment="smb"),
+                    "size_rank": None,
+                    "estimated_market_cap": "Unknown",
+                    "is_top_3_largest": False,
+                },
+                {
+                    **competitor("Mid", price=40, size_rank=3, segment="smb"),
+                    "size_rank": None,
+                    "estimated_market_cap": "",
+                    "is_top_3_largest": False,
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PricingDatabase(Path(tmp) / "pricing.db")
+            db.init()
+            db.ingest_pricing_data(payload)
+            analysis = db.analyze()
+            self.assertTrue(analysis.size_unknown)
+            featured = analysis.featured
+            self.assertTrue(featured)
+            for item in featured:
+                self.assertNotIn("largest company", item.reasons)
+            names = [item.name for item in featured]
+            self.assertIn("Zulu", names)
+            self.assertIn("Alpha", names)
+            report = db.render_markdown_report(analysis)
+            self.assertIn("Company size is unknown", report)
+            self.assertIn("No competitor is labeled largest", report)
+            db.close()
+
+
 class PricingDataParseTests(unittest.TestCase):
     def test_fenced_pricing_data_block_is_parsed_and_invalid_block_is_ignored(self) -> None:
         text = (

@@ -524,7 +524,11 @@ definitions:
         description: UTC timestamp of the last successful GitHub push, or null.
       last_commit_sha:
         type: [string, "null"]
-        description: SHA of the latest local commit, or null before the first commit.
+        description: >
+          SHA of the previous content commit at the time this file was written.
+          A commit cannot store its own hash. After a successful sync, read
+          git rev-parse HEAD for the commit that was just pushed. Null before
+          the first commit.
       pending_push:
         type: boolean
         description: True when a local commit still needs to be pushed to GitHub.
