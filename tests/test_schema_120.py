@@ -59,7 +59,7 @@ class MigrationTests(unittest.TestCase):
                 {
                     "decision_id": "gate-0005",
                     "date": "2026-12-31T00:00:00Z",
-                    "stage": "02. Market & Competitor Wide Scan",
+                    "stage": "03. Market & Competitor Wide Scan",
                     "is_gate": True,
                     "topic": "Decision gate: terminate",
                     "choice": "terminate",
@@ -74,7 +74,7 @@ class MigrationTests(unittest.TestCase):
             (path / "PROJECT_STATE.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
             state = ProductTracker(path, git_sync=False).load_state()
             self.assertEqual(state["status"], "on_hold")
-            self.assertEqual(state["schema_version"], "1.4.0")
+            self.assertEqual(state["schema_version"], "1.5.0")
             self.assertEqual(state["decisions"][0]["decision_id"], "dec-0001")
             self.assertEqual(state["decisions"][0]["choice"], "kill")
             self.assertEqual(state["decisions"][0]["reason"]["reason_text"], "no demand")
@@ -263,7 +263,7 @@ class CompetitorRenameTests(unittest.TestCase):
             self.assertTrue((path / "data" / "competitor.db").is_file())
             self.assertFalse((path / "data" / "pricing.db").exists())
             state = tracker.load_state()
-            self.assertEqual(state["schema_version"], "1.4.0")
+            self.assertEqual(state["schema_version"], "1.5.0")
             self.assertIn("noteworthy_features", state["feature_summary"])
             self.assertNotIn("requisite_features", state["feature_summary"])
             tracker.migrate()

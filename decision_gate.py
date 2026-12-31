@@ -1175,7 +1175,13 @@ def _pivot_options(value: Any) -> list[dict[str, Any]]:
 
 
 def _pricing_card_summary(tracker: ProductTracker, stage: str) -> str:
-    if not stage.startswith("02."):
+    from gatekeeper import stage_key
+
+    if stage_key(stage) == "market_landscape":
+        from landscape_stage import landscape_card_summary
+
+        return landscape_card_summary(tracker)
+    if stage_key(stage) != "competitor_scan":
         return ""
     from competitor_db import PricingDatabase
 

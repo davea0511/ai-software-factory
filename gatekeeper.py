@@ -43,14 +43,15 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 TRACKS: dict[str, tuple[str, ...]] = {
     "A": (
         "01. Raw Concept & Thesis",
-        "02. Market & Competitor Wide Scan",
-        "03. ICP & Pain-Point Validation",
-        "04. Unit Economics & Pricing Stress-Test",
-        "05. Technical Feasibility & Moat Audit",
-        "06. Go-to-Market & Distribution Fit",
-        "07. Risk, Legal & Compliance Gate",
-        "08. Human Go/No-Go Review Gate",
-        "09. Graduated to PRD / Archived",
+        "02. Market Landscape & Trends",
+        "03. Market & Competitor Wide Scan",
+        "04. ICP & Pain-Point Validation",
+        "05. Unit Economics & Pricing Stress-Test",
+        "06. Technical Feasibility & Moat Audit",
+        "07. Go-to-Market & Distribution Fit",
+        "08. Risk, Legal & Compliance Gate",
+        "09. Human Go/No-Go Review Gate",
+        "10. Graduated to PRD / Archived",
     ),
     "B": (
         "01. Backlog & Idea Intake",
@@ -66,7 +67,7 @@ TRACKS: dict[str, tuple[str, ...]] = {
 }
 
 HUMAN_GATES = {
-    "08. Human Go/No-Go Review Gate",
+    "09. Human Go/No-Go Review Gate",
     "04. Human Gate: Contract Sign-Off",
     "07. Human Gate: Diff & Demo Review",
     "09. Mandatory Staging Gate Approval & Release",
@@ -257,6 +258,38 @@ def is_placeholder(value: str | None) -> bool:
 
 def normalize_title(title: str) -> str:
     return _STAGE_PREFIX.sub("", title.strip()).casefold()
+
+
+STAGE_KEYS = {
+    "raw concept & thesis": "raw_concept",
+    "market landscape & trends": "market_landscape",
+    "market & competitor wide scan": "competitor_scan",
+    "icp & pain-point validation": "icp",
+    "unit economics & pricing stress-test": "unit_economics",
+    "technical feasibility & moat audit": "technical_feasibility",
+    "go-to-market & distribution fit": "go_to_market",
+    "risk, legal & compliance gate": "risk_legal",
+    "human go/no-go review gate": "go_no_go",
+    "graduated to prd / archived": "graduated",
+}
+
+# Old Track A titles, used only to remap saved product state.
+TRACK_A_TITLE_REMAP = {
+    "02. Market & Competitor Wide Scan": "03. Market & Competitor Wide Scan",
+    "03. ICP & Pain-Point Validation": "04. ICP & Pain-Point Validation",
+    "04. Unit Economics & Pricing Stress-Test": "05. Unit Economics & Pricing Stress-Test",
+    "05. Technical Feasibility & Moat Audit": "06. Technical Feasibility & Moat Audit",
+    "06. Go-to-Market & Distribution Fit": "07. Go-to-Market & Distribution Fit",
+    "07. Risk, Legal & Compliance Gate": "08. Risk, Legal & Compliance Gate",
+    "08. Human Go/No-Go Review Gate": "09. Human Go/No-Go Review Gate",
+    "09. Graduated to PRD / Archived": "10. Graduated to PRD / Archived",
+}
+
+
+def stage_key(title: str | None) -> str:
+    if not title:
+        return ""
+    return STAGE_KEYS.get(normalize_title(title), "")
 
 
 def identify_stage(title: str | None) -> tuple[str, str] | None:

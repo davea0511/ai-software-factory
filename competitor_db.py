@@ -194,6 +194,35 @@ CREATE TABLE IF NOT EXISTS ecosystem_players (
     confidence TEXT NOT NULL DEFAULT 'unknown'
 );
 
+CREATE TABLE IF NOT EXISTS value_chain_players (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    player_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    classification TEXT NOT NULL DEFAULT 'other',
+    trend TEXT NOT NULL DEFAULT 'Unknown',
+    evidence TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL DEFAULT 'unknown',
+    recorded_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS market_factors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    factor_id TEXT NOT NULL DEFAULT '',
+    section TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    trend TEXT NOT NULL DEFAULT 'Unknown',
+    evidence TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL DEFAULT 'unknown',
+    impact TEXT NOT NULL DEFAULT '',
+    mitigation TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS exclusion_decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     exclusion_id TEXT NOT NULL,
@@ -731,6 +760,119 @@ class PricingDatabase:
                 (wanted,),
             )
         )
+
+    def store_landscape(self, payload: dict[str, Any]) -> None:
+        """Replace the latest landscape rows. Earlier competitor scans stay."""
+        conn = self.connect()
+        conn.execute("DELETE FROM market_factors")
+        conn.execute("DELETE FROM value_chain_players")
+        conn.execute("DELETE FROM ecosystem_players WHERE player_id LIKE 'land-%'")
+        when = utc_now()
+        players = payload.get("players") if isinstance(payload.get("players"), list) else []
+        for index, item in enumerate(players, start=1):
+            if not isinstance(item, dict):
+                continue
+            player_id = _text(item.get("player_id")) or f"land-{index:04d}"
+            classification = _classification(item.get("classification") or item.get("role"))
+            conn.execute(
+                """
+                INSERT INTO value_chain_players (
+                    player_id, name, role, classification, trend, evidence,
+                    source_url, confidence, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    player_id,
+                    _text(item.get("name")),
+                    _text(item.get("role")),
+                    classification,
+                    _text(item.get("trend")) or "Unknown",
+                    _text(item.get("evidence")),
+                    _text(item.get("source_url")),
+                    _level3(item.get("confidence")),
+                    when,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO ecosystem_players (
+                    player_id, name, role_in_chain, classification, partner_type,
+                    controls_budget, controls_customer_relationship, switching_power,
+                    is_control_point, relationship_intent, rationale, competitor_id,
+                    source_url, confidence
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    player_id,
+                    _text(item.get("name")),
+                    _text(item.get("role")),
+                    classification,
+                    _optional_text(item.get("partner_type")),
+                    0,
+                    0,
+                    "unknown",
+                    0,
+                    "neutral",
+                    _text(item.get("trend")),
+                    None,
+                    _text(item.get("source_url")),
+                    _level3(item.get("confidence")),
+                ),
+            )
+        sections = (
+            ("market_size", _market_size_rows(payload.get("market_size"))),
+            ("demand", payload.get("demand")),
+            ("technology", payload.get("technologies")),
+            ("dependency", payload.get("dependencies")),
+        )
+        for section, rows in sections:
+            if not isinstance(rows, list):
+                continue
+            for index, item in enumerate(rows, start=1):
+                if not isinstance(item, dict):
+                    continue
+                trend = _text(item.get("trend")) or "Unknown"
+                if trend not in {"Growing", "Stable", "Shrinking", "Unknown"}:
+                    trend = "Unknown"
+                conn.execute(
+                    """
+                    INSERT INTO market_factors (
+                        factor_id, section, name, kind, detail, trend, evidence,
+                        source_url, confidence, impact, mitigation, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"{section}-{index:04d}",
+                        section,
+                        _text(item.get("name") or item.get("measure")),
+                        _text(item.get("kind")),
+                        _text(item.get("value") or item.get("effect") or item.get("detail")),
+                        trend,
+                        _text(item.get("evidence") or item.get("method") or item.get("sources")),
+                        _text(item.get("source_url")),
+                        _level3(item.get("confidence")),
+                        _text(item.get("impact")),
+                        _text(item.get("mitigation")),
+                        when,
+                    ),
+                )
+        conn.commit()
+
+    def landscape_card_lines(self) -> list[str]:
+        rows = list(self.connect().execute("SELECT * FROM market_factors ORDER BY id ASC"))
+        if not rows:
+            return []
+        lines: list[str] = []
+        for row in rows:
+            if row["section"] == "market_size":
+                lines.append(f"{row['name']}: {row['detail'] or 'Unknown'} ({row['trend']})")
+        drivers = [row for row in rows if row["section"] == "demand"][:3]
+        risks = [row for row in rows if row["section"] == "dependency"][:3]
+        for row in drivers:
+            lines.append(f"Driver: {row['name']} ({row['trend']})")
+        for row in risks:
+            lines.append(f"Risk: {row['name']} ({row['trend']})")
+        return lines
 
     def approved_exclusions(self) -> list[sqlite3.Row]:
         return list(
@@ -2065,6 +2207,8 @@ def _competitor_type(value: Any) -> str:
 
 def _classification(value: Any) -> str:
     text = _text(value).casefold()
+    aliases = {"channel": "partner", "platform": "other", "platform_owner": "other"}
+    text = aliases.get(text, text)
     allowed = {"customer", "partner", "complementor", "competitor", "supplier", "regulator", "other"}
     return text if text in allowed else "other"
 
@@ -2073,6 +2217,26 @@ def _intent(value: Any) -> str:
     text = _text(value).casefold()
     allowed = {"sell_to", "partner_with", "compete", "avoid", "neutral"}
     return text if text in allowed else "neutral"
+
+
+def _market_size_rows(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, dict):
+        return []
+    rows = []
+    for key in ("tam", "sam", "som"):
+        item = value.get(key) if isinstance(value.get(key), dict) else {}
+        rows.append(
+            {
+                "name": key.upper(),
+                "value": item.get("value"),
+                "method": item.get("method"),
+                "sources": item.get("sources"),
+                "trend": item.get("trend") or "Unknown",
+                "confidence": item.get("confidence") or "unknown",
+                "source_url": item.get("source_url") or "",
+            }
+        )
+    return rows
 
 
 def _exclusion_status(value: Any) -> str:

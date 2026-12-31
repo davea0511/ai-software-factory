@@ -32,7 +32,7 @@ from competitor_db import PricingDatabase, default_competitor_db_path, parse_pri
 
 logger = logging.getLogger("product_tracker")
 
-SCHEMA_VERSION = "1.4.0"
+SCHEMA_VERSION = "1.5.0"
 DEFAULT_REPOS_DIR = "/srv/factory/repos"
 DEFAULT_ENV_FILE = "/srv/factory/.env"
 DEFAULT_OWNER = "David Austin"
@@ -301,7 +301,7 @@ def default_product_state(
         "status": "in_play",
         "current_track": "A",
         "current_stage": TRACKS["A"][0],
-        "next_gate": "08. Human Go/No-Go Review Gate",
+        "next_gate": "09. Human Go/No-Go Review Gate",
         "blocked_on": None,
         "github_repo": github_repo,
         "vikunja_project_id": vikunja_project_id,
@@ -420,6 +420,48 @@ def next_gate_id(reviews: list[Any]) -> str:
     return f"gate-{highest + 1:04d}"
 
 
+def _remap_track_a_stages(state: dict[str, Any]) -> None:
+    """Move old Track A titles to the 1.5 numbering. Safe to run twice."""
+    from gatekeeper import TRACK_A_TITLE_REMAP, TRACKS
+
+    stages = state.get("stages")
+    if not isinstance(stages, dict):
+        return
+    already = "02. Market Landscape & Trends" in stages and "03. Market & Competitor Wide Scan" in stages
+    if not already and "02. Market & Competitor Wide Scan" in stages:
+        remapped: dict[str, Any] = {}
+        for title, entry in stages.items():
+            remapped[TRACK_A_TITLE_REMAP.get(title, title)] = entry
+        for title in TRACKS["A"]:
+            remapped.setdefault(title, empty_stage_progress())
+        landscape = remapped.get("02. Market Landscape & Trends")
+        if isinstance(landscape, dict) and landscape.get("status") != "not_started":
+            # A freshly inserted landscape stage has not run.
+            if not landscape.get("artifact_path") and not landscape.get("run_count"):
+                landscape["status"] = "not_started"
+        remapped["02. Market Landscape & Trends"] = remapped.get("02. Market Landscape & Trends") or empty_stage_progress()
+        state["stages"] = remapped
+        state["stage_title_history"] = [
+            {"from": old, "to": new} for old, new in TRACK_A_TITLE_REMAP.items()
+        ]
+    current = str(state.get("current_stage") or "")
+    if current in TRACK_A_TITLE_REMAP and "02. Market Landscape & Trends" in (state.get("stages") or {}):
+        # Only rewrite current_stage when the old competitor-scan title is still stored.
+        if current == "02. Market & Competitor Wide Scan" or current in TRACK_A_TITLE_REMAP:
+            if not already or current in TRACK_A_TITLE_REMAP:
+                state["current_stage"] = TRACK_A_TITLE_REMAP.get(current, current)
+    next_gate = str(state.get("next_gate") or "")
+    if next_gate in TRACK_A_TITLE_REMAP:
+        state["next_gate"] = TRACK_A_TITLE_REMAP[next_gate]
+    for collection in ("decisions", "open_questions", "gate_reviews"):
+        rows = state.get(collection)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if isinstance(row, dict) and row.get("stage") in TRACK_A_TITLE_REMAP:
+                row["stage"] = TRACK_A_TITLE_REMAP[str(row.get("stage"))]
+
+
 def migrate_product_state(state: dict[str, Any]) -> dict[str, Any]:
     """Upgrade a 1.1.0 product state to 1.2.0 without dropping recorded facts."""
     migrated = dict(state)
@@ -434,6 +476,7 @@ def migrate_product_state(state: dict[str, Any]) -> dict[str, Any]:
     for key, value in defaults.items():
         if key not in migrated or migrated[key] is None:
             migrated[key] = value
+    _remap_track_a_stages(migrated)
     stages = migrated.get("stages")
     if isinstance(stages, dict):
         for title, entry in list(stages.items()):
@@ -820,7 +863,11 @@ class ProductTracker:
             state["blocked_on"] = None
         if artifact_text:
             self.apply_stage_outputs(state, stage, artifact_text)
-        if artifact_text and stage == "02. Market & Competitor Wide Scan":
+        from gatekeeper import stage_key
+
+        if artifact_text and stage_key(stage) == "market_landscape":
+            self.ingest_landscape(artifact_text)
+        if artifact_text and stage_key(stage) == "competitor_scan":
             counts = self.ingest_stage_pricing(artifact_text, event_key=event_key, gemini=gemini)
             if counts:
                 self.refresh_pricing_summaries(state)
@@ -870,6 +917,11 @@ class ProductTracker:
         path = discovery / filename
         path.write_text(text, encoding="utf-8")
         return f"docs/discovery/{filename}"
+
+    def ingest_landscape(self, artifact_text: str) -> None:
+        from landscape_stage import ingest_landscape_writeup
+
+        ingest_landscape_writeup(self, artifact_text)
 
     def ingest_stage_pricing(
         self,
@@ -1039,6 +1091,29 @@ class ProductTracker:
                 extra.rename(self.repo / "data" / f"competitor.db{suffix}")
         return True
 
+    def backfill_landscape(self) -> dict[str, Any]:
+        """Run Stage 02 landscape for a product that already moved past it. Does not move the card."""
+        from stage_executor import GeminiClient, StageJob, build_prompt
+
+        state = self.load_state()
+        stage = "02. Market Landscape & Trends"
+        entry = (state.get("stages") or {}).get(stage) or empty_stage_progress()
+        if entry.get("status") == "succeeded" and entry.get("artifact_path"):
+            return state
+        previous_stage = str(state.get("current_stage") or "")
+        gemini = GeminiClient(os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"))
+        job = StageJob(0, str(state.get("product_id") or ""), str(state.get("name") or ""), "", "A", stage)
+        prompt = build_prompt(job, [], web_search=True)
+        result = gemini.generate(prompt, web_search=True)
+        text = result.text if result.ok else "SUMMARY: Landscape backfill did not return text.\n"
+        self.record_stage(stage, "succeeded" if result.ok else "failed", summary="Landscape backfill.", artifact_text=text, track="A")
+        state = self.load_state()
+        if previous_stage and previous_stage != stage:
+            state["current_stage"] = previous_stage
+            self.append_activity("backfill", "landscape stage recorded without moving the card")
+            return self.commit_and_sync("product: landscape backfill", state)
+        return state
+
     def migrate(self) -> dict[str, Any]:
         """Upgrade state and the competitor database in place. Safe to run twice."""
         renamed = self.rename_competitor_database()
@@ -1051,11 +1126,11 @@ class ProductTracker:
                 state["feature_summary"] = db.feature_summary()
         finally:
             db.close()
-        detail = "schema 1.3.0"
+        detail = f"schema {SCHEMA_VERSION}"
         if renamed:
             detail += "; renamed data/pricing.db to data/competitor.db"
-        self.append_activity("migrate", detail, event_key="migrate:1.4.0")
-        return self.commit_and_sync("product: migrate schema 1.4.0", state)
+        self.append_activity("migrate", detail, event_key=f"migrate:{SCHEMA_VERSION}")
+        return self.commit_and_sync(f"product: migrate schema {SCHEMA_VERSION}", state)
 
     def sync(self) -> dict[str, Any]:
         state = self.load_state()
@@ -1300,8 +1375,12 @@ def backfill_product(
         if ident and ident not in str(path) and ident not in text[:200]:
             continue
         tracker.copy_discovery_writeup(stage, text)
-        if stage == "02. Market & Competitor Wide Scan":
+        from gatekeeper import stage_key
+
+        if stage_key(stage) == "competitor_scan":
             tracker.ingest_stage_pricing(text)
+        if stage_key(stage) == "market_landscape":
+            tracker.ingest_landscape(text)
         copied += 1
     tracker.append_activity("backfill", f"copied {copied} write-ups")
     tracker.commit_and_sync("product: backfill", tracker.load_state())
@@ -1359,6 +1438,12 @@ def main(argv: list[str] | None = None) -> int:
     migrate_parser = sub.add_parser("migrate", help="Upgrade PROJECT_STATE.yaml and competitor.db in place")
     migrate_parser.add_argument("--slug", required=True)
 
+    landscape_parser = sub.add_parser(
+        "backfill-landscape",
+        help="Run the market landscape stage for an existing product without moving its card",
+    )
+    landscape_parser.add_argument("--slug", required=True)
+
     backfill_parser = sub.add_parser("backfill", help="Copy saved stage write-ups into the product repo")
     backfill_parser.add_argument("--slug", required=True)
     backfill_parser.add_argument("--artifacts-dir", required=True)
@@ -1400,6 +1485,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "migrate":
             tracker.migrate()
+        elif args.command == "backfill-landscape":
+            tracker.backfill_landscape()
         elif args.command == "record-decision":
             tracker.record_decision(
                 topic=args.topic,

@@ -127,3 +127,9 @@ Opened a follow-up after pull request 10 merged. A feature is noteworthy when 30
 Opened a follow-up after pull request 12 merged. The Stage 02 card lists widespread and noteworthy features with commonality percent. The product report adds a trend table and a competitor-by-feature matrix. Trend lookup uses Wayback snapshots and the selected Gemini model. Google Trends via pytrends did not run reliably here, so that signal is skipped when the library fails. Schema version is 1.4.0.
 
 `python3 -m unittest discover -s tests -v`: 120 tests passed.
+
+## 2026-12-31 (MT) — Market landscape stage and Track A renumber
+
+Opened a follow-up after pull request 13 merged. Track A now has a new Stage 02, Market Landscape and Trends. The old stages 02 through 07 moved to 03 through 08. The human Go/No-Go gate is now 09, and Graduated is 10. Schema version is 1.5.0. Existing product state remaps on migrate. The Vikunja bucket script has a dry run and does not move cards.
+
+`python3 -m unittest discover -s tests -v`: 124 tests passed.

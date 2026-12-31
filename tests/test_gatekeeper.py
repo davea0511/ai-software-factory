@@ -34,14 +34,15 @@ class StageMapTests(unittest.TestCase):
             TRACKS["A"],
             (
                 "01. Raw Concept & Thesis",
-                "02. Market & Competitor Wide Scan",
-                "03. ICP & Pain-Point Validation",
-                "04. Unit Economics & Pricing Stress-Test",
-                "05. Technical Feasibility & Moat Audit",
-                "06. Go-to-Market & Distribution Fit",
-                "07. Risk, Legal & Compliance Gate",
-                "08. Human Go/No-Go Review Gate",
-                "09. Graduated to PRD / Archived",
+                "02. Market Landscape & Trends",
+                "03. Market & Competitor Wide Scan",
+                "04. ICP & Pain-Point Validation",
+                "05. Unit Economics & Pricing Stress-Test",
+                "06. Technical Feasibility & Moat Audit",
+                "07. Go-to-Market & Distribution Fit",
+                "08. Risk, Legal & Compliance Gate",
+                "09. Human Go/No-Go Review Gate",
+                "10. Graduated to PRD / Archived",
             ),
         )
         self.assertEqual(
@@ -62,7 +63,7 @@ class StageMapTests(unittest.TestCase):
         self.assertEqual(
             HUMAN_GATES,
             {
-                "08. Human Go/No-Go Review Gate",
+                "09. Human Go/No-Go Review Gate",
                 "04. Human Gate: Contract Sign-Off",
                 "07. Human Gate: Diff & Demo Review",
                 "09. Mandatory Staging Gate Approval & Release",
@@ -70,8 +71,8 @@ class StageMapTests(unittest.TestCase):
         )
         self.assertEqual(identify_stage("5. Sub-MVP Build Queue"), ("B", "05. Sub-MVP Build Queue"))
         self.assertEqual(
-            identify_stage("08. Human Go/No-Go Review Gate"),
-            ("A", "08. Human Go/No-Go Review Gate"),
+            identify_stage("09. Human Go/No-Go Review Gate"),
+            ("A", "09. Human Go/No-Go Review Gate"),
         )
         self.assertIsNone(identify_stage("Backlog"))
 

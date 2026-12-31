@@ -21,7 +21,7 @@ from stage_executor import StageJob, build_prompt
 from tests.support import git_stdout, git_subjects, temporary_env
 
 
-PRICING_WRITEUP = """# IDEA-0011 — 02. Market & Competitor Wide Scan
+PRICING_WRITEUP = """# IDEA-0011 — 03. Market & Competitor Wide Scan
 
 SUMMARY: Scan complete.
 
@@ -108,7 +108,7 @@ class ProductInitTests(unittest.TestCase):
             path = init_product(slug="tool-library", name="Neighborhood tool library", repos_dir=tmp, git_sync=False)
             tracker = ProductTracker(path, git_sync=False)
             tracker.record_stage(
-                "02. Market & Competitor Wide Scan",
+                "03. Market & Competitor Wide Scan",
                 "succeeded",
                 summary="Scan complete.",
                 artifact_text=PRICING_WRITEUP,
@@ -116,7 +116,7 @@ class ProductInitTests(unittest.TestCase):
                 source_count=2,
             )
             state = tracker.load_state()
-            entry = state["stages"]["02. Market & Competitor Wide Scan"]
+            entry = state["stages"]["03. Market & Competitor Wide Scan"]
             self.assertEqual(entry["status"], "succeeded")
             self.assertEqual(entry["summary"], "Scan complete.")
             self.assertTrue((path / "docs" / "discovery" / "02.-market-&-competitor-wide-scan.md").is_file() or any(
@@ -128,7 +128,7 @@ class ProductInitTests(unittest.TestCase):
                 choice="Stay under $40",
                 rationale="SMB median is near $29.",
                 decided_by="David Austin",
-                stage="04. Unit Economics & Pricing Stress-Test",
+                stage="05. Unit Economics & Pricing Stress-Test",
                 quantifiable_impact="target price 29 USD",
             )
             state = tracker.load_state()
@@ -199,7 +199,7 @@ class TrackerWiringTests(unittest.TestCase):
                 identifier="IDEA-0011",
                 title="Neighborhood tool library",
                 track="A",
-                stage="02. Market & Competitor Wide Scan",
+                stage="03. Market & Competitor Wide Scan",
                 status="succeeded",
                 settings=settings,
             )
@@ -212,7 +212,7 @@ class TrackerWiringTests(unittest.TestCase):
                 identifier="IDEA-0011",
                 title="Neighborhood tool library",
                 track="A",
-                stage="02. Market & Competitor Wide Scan",
+                stage="03. Market & Competitor Wide Scan",
                 status="succeeded",
                 summary="Scan complete.",
                 artifact_text=PRICING_WRITEUP,
@@ -226,7 +226,7 @@ class TrackerWiringTests(unittest.TestCase):
 
     def test_stage_02_prompt_asks_for_n_stats_featured_competitors_and_pricing_data(self) -> None:
         prompt = build_prompt(
-            StageJob(1, "IDEA-1", "Neighborhood tool library", "", "A", "02. Market & Competitor Wide Scan"),
+            StageJob(1, "IDEA-1", "Neighborhood tool library", "", "A", "03. Market & Competitor Wide Scan"),
             [],
         )
         self.assertIn("Scan the market and competitors", prompt)
@@ -315,7 +315,7 @@ class TrackerBugfixTests(unittest.TestCase):
             path = init_product(slug="tool-library", name="Neighborhood tool library", repos_dir=tmp, git_sync=False)
             tracker = ProductTracker(path, git_sync=False)
             tracker.record_stage(
-                "02. Market & Competitor Wide Scan",
+                "03. Market & Competitor Wide Scan",
                 "succeeded",
                 summary="Scan complete.",
                 artifact_text=PRICING_WRITEUP,
@@ -323,7 +323,7 @@ class TrackerBugfixTests(unittest.TestCase):
                 event_key="stage-run:11:succeeded",
             )
             tracker.record_stage(
-                "02. Market & Competitor Wide Scan",
+                "03. Market & Competitor Wide Scan",
                 "succeeded",
                 summary="Scan complete.",
                 artifact_text=PRICING_WRITEUP,
@@ -331,15 +331,15 @@ class TrackerBugfixTests(unittest.TestCase):
                 event_key="stage-run:12:succeeded",
             )
             log = (path / "ACTIVITY_LOG.md").read_text(encoding="utf-8")
-            self.assertEqual(log.count("02. Market & Competitor Wide Scan succeeded"), 2)
+            self.assertEqual(log.count("03. Market & Competitor Wide Scan succeeded"), 2)
             self.assertEqual(log.count("ingested 1 competitors and 1 scenarios"), 2)
 
     def test_retried_identical_event_key_is_logged_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = init_product(slug="tool-library", name="Neighborhood tool library", repos_dir=tmp, git_sync=False)
             tracker = ProductTracker(path, git_sync=False)
-            tracker.append_activity("stage", "02. Market & Competitor Wide Scan succeeded", event_key="stage-run:11:succeeded")
-            tracker.append_activity("stage", "02. Market & Competitor Wide Scan succeeded", event_key="stage-run:11:succeeded")
+            tracker.append_activity("stage", "03. Market & Competitor Wide Scan succeeded", event_key="stage-run:11:succeeded")
+            tracker.append_activity("stage", "03. Market & Competitor Wide Scan succeeded", event_key="stage-run:11:succeeded")
             tracker.ingest_stage_pricing(PRICING_WRITEUP, event_key="stage-run:11:succeeded")
             tracker.ingest_stage_pricing(PRICING_WRITEUP, event_key="stage-run:11:succeeded")
             tracker.append_activity("note", "no key")
