@@ -54,8 +54,10 @@ class GateParseTests(unittest.TestCase):
         self.assertEqual(parse_gate_command("/gate approve-pivot apply it").action, "approve-pivot")
         self.assertIsNone(parse_gate_command("no command here"))
         labeled = parse_gate_labels({"labels": [{"title": "gate:terminate"}]})
-        self.assertEqual(labeled.action, "terminate")
+        self.assertEqual(labeled.action, "kill")
         self.assertEqual(labeled.source, "label")
+        self.assertEqual(parse_gate_command("/gate kill too crowded").action, "kill")
+        self.assertEqual(parse_gate_command("/gate hold waiting on a partner").notes, "waiting on a partner")
 
 
 class GateMemoTests(unittest.TestCase):
@@ -90,7 +92,9 @@ class GateMemoTests(unittest.TestCase):
             self.assertIn("Patterns worth drilling into", memo.read_text(encoding="utf-8"))
             self.assertTrue(gemini.prompts)
             state = ProductTracker(Path(tmp) / "idea-0011", git_sync=False).load_state()
-            self.assertEqual(state["status"], "pending")
+            self.assertEqual(state["status"], "in_play")
+            self.assertEqual(state["stages"]["02. Market & Competitor Wide Scan"]["status"], "awaiting_review")
+            self.assertEqual(state["gate_reviews"][-1]["status"], "awaiting_decision")
             self.assertEqual(validate_product_state(state), [])
 
     def test_memo_is_skipped_when_flag_is_off(self) -> None:
@@ -150,7 +154,9 @@ class GateDecisionPathTests(unittest.TestCase):
             self.assertTrue(any(item.name.endswith("-prior.md") for item in discovery.iterdir()) or "Prior scan." in text)
             state = ProductTracker(path, git_sync=False).load_state()
             self.assertEqual(state["status"], "in_play")
-            self.assertEqual(state["decisions"][-1]["decision"], "deeper")
+            self.assertEqual(state["decisions"][-1]["choice"], "deeper")
+            self.assertEqual(state["decisions"][-1]["decision_id"], "dec-0001")
+            self.assertTrue(state["decisions"][-1]["reason"]["reason_text"])
             self.assertEqual(state["decisions"][-1]["decided_by"], "dave")
             self.assertEqual(validate_product_state(state), [])
 
@@ -185,8 +191,8 @@ class GateDecisionPathTests(unittest.TestCase):
             )
             self.assertIn("Updated problem.", (path / "docs" / "PRD.md").read_text(encoding="utf-8"))
             state = ProductTracker(path, git_sync=False).load_state()
-            self.assertEqual(state["decisions"][-1]["decision"], "approve-pivot")
-            self.assertIn("docs/PRD.md", state["decisions"][-1]["approved_changes"])
+            self.assertEqual(state["decisions"][-1]["choice"], "approve-pivot")
+            self.assertIn("docs/PRD.md", state["pivots"][-1]["applied_files"])
 
     def test_proceed_records_decision_and_returns_the_next_stage_job(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,7 +231,7 @@ class GateDecisionPathTests(unittest.TestCase):
             self.assertTrue(any("/buckets/9/tasks" in item for item in calls))
             state = ProductTracker(path, git_sync=False).load_state()
             self.assertEqual(state["current_stage"], "03. ICP & Pain-Point Validation")
-            self.assertEqual(state["decisions"][-1]["decision"], "proceed")
+            self.assertEqual(state["decisions"][-1]["choice"], "proceed")
             client.close()
 
     def test_proceed_reports_missing_move_permission(self) -> None:
@@ -264,9 +270,10 @@ class GateDecisionPathTests(unittest.TestCase):
     def test_terminate_sets_status_and_blocks_later_decisions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings, path = self._ready(tmp)
+            before = ProductTracker(path, git_sync=False).load_state()["current_stage"]
             handle_gate_decision(
                 settings=settings,
-                gemini=FakeGemini("unused"),
+                gemini=FakeGemini("strategic_misfit"),
                 vikunja=None,
                 stage_worker=None,
                 task=_task(),
@@ -274,9 +281,11 @@ class GateDecisionPathTests(unittest.TestCase):
                 decided_by="dave",
             )
             state = ProductTracker(path, git_sync=False).load_state()
-            self.assertEqual(state["status"], "terminated")
-            self.assertEqual(state["current_stage"], "09. Graduated to PRD / Archived")
-            self.assertEqual(state["decisions"][-1]["decision"], "terminate")
+            self.assertEqual(state["status"], "killed")
+            self.assertEqual(state["current_stage"], before)
+            self.assertNotEqual(state["current_stage"], "09. Graduated to PRD / Archived")
+            self.assertEqual(state["decisions"][-1]["choice"], "kill")
+            self.assertEqual(state["decisions"][-1]["vikunja_target_column"], "Killed")
             ignored = handle_gate_decision(
                 settings=settings,
                 gemini=FakeGemini("unused"),
@@ -287,6 +296,49 @@ class GateDecisionPathTests(unittest.TestCase):
                 decided_by="dave",
             )
             self.assertIsNone(ignored)
+
+    def test_kill_without_reason_changes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings, path = self._ready(tmp)
+            before = ProductTracker(path, git_sync=False).load_state()
+            handle_gate_decision(
+                settings=settings,
+                gemini=FakeGemini("unused"),
+                vikunja=None,
+                stage_worker=None,
+                task=_task(),
+                decision=GateDecision("kill", "   ", "comment"),
+                decided_by="dave",
+            )
+            after = ProductTracker(path, git_sync=False).load_state()
+            self.assertEqual(after["status"], before["status"])
+            self.assertEqual(after["decisions"], before["decisions"])
+
+    def test_hold_and_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings, path = self._ready(tmp)
+            handle_gate_decision(
+                settings=settings,
+                gemini=FakeGemini("waiting_on_david"),
+                vikunja=None,
+                stage_worker=None,
+                task=_task(),
+                decision=GateDecision("hold", "waiting on a partner quote", "comment"),
+                decided_by="dave",
+            )
+            state = ProductTracker(path, git_sync=False).load_state()
+            self.assertEqual(state["status"], "on_hold")
+            handle_gate_decision(
+                settings=settings,
+                gemini=FakeGemini("unused"),
+                vikunja=None,
+                stage_worker=None,
+                task=_task(),
+                decision=GateDecision("resume", "", "comment"),
+                decided_by="dave",
+            )
+            state = ProductTracker(path, git_sync=False).load_state()
+            self.assertEqual(state["status"], "in_play")
 
 
 if __name__ == "__main__":

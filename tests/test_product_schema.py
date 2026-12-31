@@ -156,7 +156,8 @@ class ProductStateValidationTests(unittest.TestCase):
     def test_default_product_state_matches_the_schema(self) -> None:
         state = default_product_state(slug="tool-library", name="Neighborhood tool library")
         self.assertEqual(validate_product_state(state), [])
-        self.assertEqual(state["status"], "discovery")
+        self.assertEqual(state["status"], "in_play")
+        self.assertEqual(state["schema_version"], "1.2.0")
         self.assertEqual(state["prd_path"], "docs/PRD.md")
         self.assertIn("02. Market & Competitor Wide Scan", state["stages"])
         self.assertEqual(state["stages"]["01. Raw Concept & Thesis"]["status"], "not_started")
@@ -212,6 +213,20 @@ class ProductStateValidationTests(unittest.TestCase):
             }
         ]
         self.assertEqual(validate_product_state(state), [])
+
+    def test_shared_pricing_fields_are_optional_on_every_scenario_type(self) -> None:
+        scenarios = sample_scenarios()
+        for rows in scenarios.values():
+            rows[0]["scenario_id"] = "price-0001"
+            rows[0]["billing_unit"] = "flat"
+            rows[0]["plan_audience"] = "neighborhood libraries"
+            rows[0]["is_estimated"] = False
+            rows[0]["features"] = rows[0].get("features") or ["catalog"]
+        self.assertEqual(validate_pricing_scenarios(scenarios), [])
+        broken = sample_scenarios()
+        broken["recurring"][0]["target_segment"] = "smb"
+        problems = validate_pricing_scenarios(broken)
+        self.assertTrue(any("target_segment" in item for item in problems))
 
 
 if __name__ == "__main__":

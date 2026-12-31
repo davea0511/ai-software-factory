@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 import statistics
@@ -51,6 +52,13 @@ TIGHTNESS_RATIO = 0.80
 MIN_GROUPS_FOR_SPLIT = 2
 MIN_PRICED_PER_GROUP = 2
 
+COMPETITOR_TIERS = ("large_well_known", "smaller", "unclassified")
+FEATURE_COVERAGE = ("full", "partial", "none", "unknown")
+DEFAULT_LARGE_CAP = 20
+DEFAULT_SMALL_CAP = 20
+DEFAULT_REQUISITE_PCT = 30.0
+DEFAULT_TABLE_STAKES_PCT = 80.0
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS competitors (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,7 +76,14 @@ CREATE TABLE IF NOT EXISTS competitors (
     is_top_3_largest INTEGER NOT NULL DEFAULT 0,
     size_rank INTEGER,
     source_url TEXT NOT NULL DEFAULT '',
-    scraped_at TEXT NOT NULL
+    scraped_at TEXT NOT NULL,
+    scan_id INTEGER,
+    region TEXT NOT NULL DEFAULT '',
+    size_basis TEXT NOT NULL DEFAULT '',
+    competitor_type TEXT NOT NULL DEFAULT 'unknown',
+    competitor_tier TEXT NOT NULL DEFAULT 'unclassified',
+    tier_basis TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL DEFAULT 'unknown'
 );
 
 CREATE TABLE IF NOT EXISTS pricing_scenarios (
@@ -82,6 +97,12 @@ CREATE TABLE IF NOT EXISTS pricing_scenarios (
     scenario_json TEXT NOT NULL DEFAULT '{}',
     source_url TEXT NOT NULL DEFAULT '',
     scraped_at TEXT NOT NULL,
+    scan_id INTEGER,
+    scenario_id TEXT NOT NULL DEFAULT '',
+    price_basis TEXT NOT NULL DEFAULT '',
+    fx_rate_to_usd REAL,
+    fx_rate_date TEXT,
+    is_estimated INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (competitor_id) REFERENCES competitors(id)
 );
 
@@ -90,7 +111,95 @@ CREATE TABLE IF NOT EXISTS analysis_runs (
     run_at TEXT NOT NULL,
     total_competitors INTEGER NOT NULL,
     segmented INTEGER NOT NULL DEFAULT 0,
-    summary_json TEXT NOT NULL DEFAULT '{}'
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    scan_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS scan_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_at TEXT NOT NULL,
+    stage_run_number INTEGER,
+    model_run_id TEXT,
+    competitor_count INTEGER NOT NULL DEFAULT 0,
+    scenario_count INTEGER NOT NULL DEFAULT 0,
+    large_competitor_count INTEGER NOT NULL DEFAULT 0,
+    smaller_competitor_count INTEGER NOT NULL DEFAULT 0,
+    unclassified_competitor_count INTEGER NOT NULL DEFAULT 0,
+    large_cap_reached INTEGER NOT NULL DEFAULT 0,
+    smaller_cap_reached INTEGER NOT NULL DEFAULT 0,
+    dropped_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS features (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_id INTEGER,
+    feature_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    weight REAL,
+    competitors_with_feature INTEGER NOT NULL DEFAULT 0,
+    competitors_assessed INTEGER NOT NULL DEFAULT 0,
+    prevalence_pct REAL,
+    prevalence_large_pct REAL,
+    prevalence_smaller_pct REAL,
+    requisite INTEGER NOT NULL DEFAULT 0,
+    commonality_class TEXT NOT NULL DEFAULT 'white_space'
+);
+
+CREATE TABLE IF NOT EXISTS plan_features (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_id INTEGER,
+    scenario_id TEXT NOT NULL DEFAULT '',
+    feature_id INTEGER NOT NULL,
+    coverage TEXT NOT NULL DEFAULT 'unknown',
+    note TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT 'competitor',
+    competitor_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS value_chain_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_id INTEGER,
+    step_id TEXT NOT NULL,
+    step_order INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    players_json TEXT NOT NULL DEFAULT '[]',
+    mapped_at TEXT,
+    run_number INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS ecosystem_players (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    player_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    role_in_chain TEXT NOT NULL DEFAULT '',
+    classification TEXT NOT NULL DEFAULT 'other',
+    partner_type TEXT,
+    controls_budget INTEGER NOT NULL DEFAULT 0,
+    controls_customer_relationship INTEGER NOT NULL DEFAULT 0,
+    switching_power TEXT NOT NULL DEFAULT 'unknown',
+    is_control_point INTEGER NOT NULL DEFAULT 0,
+    relationship_intent TEXT NOT NULL DEFAULT 'neutral',
+    rationale TEXT NOT NULL DEFAULT '',
+    competitor_id INTEGER,
+    source_url TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL DEFAULT 'unknown'
+);
+
+CREATE TABLE IF NOT EXISTS exclusion_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    exclusion_id TEXT NOT NULL,
+    what_we_will_not_provide TEXT NOT NULL DEFAULT '',
+    because TEXT NOT NULL DEFAULT '',
+    protects_player_id TEXT,
+    stage TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT '',
+    decided_at TEXT,
+    decision_id TEXT,
+    status TEXT NOT NULL DEFAULT 'proposed'
 );
 
 CREATE INDEX IF NOT EXISTS idx_pricing_scenarios_competitor
@@ -227,23 +336,76 @@ class PricingDatabase:
     def init(self) -> None:
         conn = self.connect()
         conn.executescript(SCHEMA)
-        self._ensure_competitor_columns()
+        self._ensure_columns()
+        self._backfill_legacy_scan()
         conn.commit()
 
-    def _ensure_competitor_columns(self) -> None:
-        """Add size-signal columns to databases created by the first tracker release."""
-        existing = {
-            str(row[1])
-            for row in self.connect().execute("PRAGMA table_info(competitors)")
+    def _table_columns(self, table: str) -> set[str]:
+        return {str(row[1]) for row in self.connect().execute(f"PRAGMA table_info({table})")}
+
+    def _ensure_columns(self) -> None:
+        """Add columns introduced after the first pricing.db release. Never drops data."""
+        additions = {
+            "competitors": {
+                "estimated_revenue": "TEXT NOT NULL DEFAULT ''",
+                "employee_count": "INTEGER",
+                "funding": "TEXT NOT NULL DEFAULT ''",
+                "scan_id": "INTEGER",
+                "region": "TEXT NOT NULL DEFAULT ''",
+                "size_basis": "TEXT NOT NULL DEFAULT ''",
+                "competitor_type": "TEXT NOT NULL DEFAULT 'unknown'",
+                "competitor_tier": "TEXT NOT NULL DEFAULT 'unclassified'",
+                "tier_basis": "TEXT NOT NULL DEFAULT ''",
+                "confidence": "TEXT NOT NULL DEFAULT 'unknown'",
+            },
+            "pricing_scenarios": {
+                "scan_id": "INTEGER",
+                "scenario_id": "TEXT NOT NULL DEFAULT ''",
+                "price_basis": "TEXT NOT NULL DEFAULT ''",
+                "fx_rate_to_usd": "REAL",
+                "fx_rate_date": "TEXT",
+                "is_estimated": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "analysis_runs": {
+                "scan_id": "INTEGER",
+            },
         }
-        extras = {
-            "estimated_revenue": "TEXT NOT NULL DEFAULT ''",
-            "employee_count": "INTEGER",
-            "funding": "TEXT NOT NULL DEFAULT ''",
-        }
-        for name, decl in extras.items():
-            if name not in existing:
-                self.connect().execute(f"ALTER TABLE competitors ADD COLUMN {name} {decl}")
+        conn = self.connect()
+        for table, extras in additions.items():
+            existing = self._table_columns(table)
+            if not existing:
+                continue
+            for name, decl in extras.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+    def _backfill_legacy_scan(self) -> None:
+        """Give pre-1.2 rows a scan id so later scans can keep history."""
+        conn = self.connect()
+        orphan = conn.execute(
+            "SELECT COUNT(*) AS n FROM competitors WHERE scan_id IS NULL"
+        ).fetchone()
+        if not orphan or int(orphan["n"]) == 0:
+            return
+        scans = conn.execute("SELECT COUNT(*) AS n FROM scan_runs").fetchone()
+        if scans and int(scans["n"]) == 0:
+            conn.execute(
+                """
+                INSERT INTO scan_runs (run_at, competitor_count, scenario_count)
+                VALUES (?, ?, ?)
+                """,
+                (
+                    utc_now(),
+                    int(conn.execute("SELECT COUNT(*) FROM competitors").fetchone()[0]),
+                    int(conn.execute("SELECT COUNT(*) FROM pricing_scenarios").fetchone()[0]),
+                ),
+            )
+        scan_id = conn.execute("SELECT MIN(id) FROM scan_runs").fetchone()[0]
+        if scan_id is None:
+            return
+        conn.execute("UPDATE competitors SET scan_id = ? WHERE scan_id IS NULL", (scan_id,))
+        conn.execute("UPDATE pricing_scenarios SET scan_id = ? WHERE scan_id IS NULL", (scan_id,))
+        conn.execute("UPDATE analysis_runs SET scan_id = ? WHERE scan_id IS NULL", (scan_id,))
 
     def close(self) -> None:
         if self._conn is not None:
@@ -257,12 +419,18 @@ class PricingDatabase:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    def latest_scan_id(self) -> int | None:
+        row = self.connect().execute("SELECT MAX(id) AS id FROM scan_runs").fetchone()
+        if row is None or row["id"] is None:
+            return None
+        return int(row["id"])
+
     def clear_scan_data(self) -> None:
-        """Replace competitor rows on a fresh Stage 02 ingest."""
-        conn = self.connect()
-        conn.execute("DELETE FROM pricing_scenarios")
-        conn.execute("DELETE FROM competitors")
-        conn.commit()
+        """Kept for callers that still ask to replace. History is preserved.
+
+        A new ingest opens a new scan instead of deleting earlier competitor rows.
+        """
+        return
 
     def upsert_competitor(self, payload: dict[str, Any], *, scraped_at: str | None = None) -> int:
         name = _text(payload.get("name"))
@@ -270,10 +438,9 @@ class PricingDatabase:
             raise ValueError("competitor name is required")
         when = scraped_at or _text(payload.get("scraped_at")) or utc_now()
         conn = self.connect()
-        existing = conn.execute(
-            "SELECT id FROM competitors WHERE name = ? COLLATE NOCASE",
-            (name,),
-        ).fetchone()
+        scan_id = _optional_int(payload.get("scan_id"))
+        tier, tier_basis = classify_competitor_tier(payload)
+        size_basis = _text(payload.get("size_basis")) or infer_size_basis(payload)
         values = (
             name,
             _text(payload.get("website_url")),
@@ -286,40 +453,31 @@ class PricingDatabase:
             _optional_int(payload.get("employee_count")),
             _text(payload.get("funding")),
             _text(payload.get("target_customer")),
-            1 if _truthy(payload.get("is_top_3_largest")) else 0,
+            0,
             _optional_int(payload.get("size_rank")),
             _text(payload.get("source_url")),
             when,
+            scan_id,
+            _text(payload.get("region")),
+            size_basis,
+            _competitor_type(payload.get("competitor_type")),
+            tier,
+            _text(payload.get("tier_basis")) or tier_basis,
+            _level3(payload.get("confidence")),
         )
-        if existing is None:
-            cur = conn.execute(
-                """
-                INSERT INTO competitors (
-                    name, website_url, segment_group, executive_summary, product_summary,
-                    value_proposition, estimated_market_cap, estimated_revenue, employee_count,
-                    funding, target_customer, is_top_3_largest, size_rank, source_url, scraped_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                values,
-            )
-            conn.commit()
-            return int(cur.lastrowid)
-        competitor_id = int(existing["id"])
-        conn.execute(
+        cur = conn.execute(
             """
-            UPDATE competitors SET
-                name = ?, website_url = ?, segment_group = ?, executive_summary = ?,
-                product_summary = ?, value_proposition = ?, estimated_market_cap = ?,
-                estimated_revenue = ?, employee_count = ?, funding = ?,
-                target_customer = ?, is_top_3_largest = ?, size_rank = ?,
-                source_url = ?, scraped_at = ?
-            WHERE id = ?
+            INSERT INTO competitors (
+                name, website_url, segment_group, executive_summary, product_summary,
+                value_proposition, estimated_market_cap, estimated_revenue, employee_count,
+                funding, target_customer, is_top_3_largest, size_rank, source_url, scraped_at,
+                scan_id, region, size_basis, competitor_type, competitor_tier, tier_basis, confidence
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            values + (competitor_id,),
+            values,
         )
-        conn.execute("DELETE FROM pricing_scenarios WHERE competitor_id = ?", (competitor_id,))
         conn.commit()
-        return competitor_id
+        return int(cur.lastrowid)
 
     def add_scenario(
         self,
@@ -355,51 +513,101 @@ class PricingDatabase:
                     "id",
                 }
             }
+        currency = _text(payload.get("currency") or scenario_obj.get("currency") or "USD") or "USD"
+        fx_rate = _optional_float(payload.get("fx_rate_to_usd") or scenario_obj.get("fx_rate_to_usd"))
         amount = payload.get("normalized_amount_usd")
         if amount is None:
-            amount = comparable_amount_usd(scenario_type, scenario_obj, payload.get("currency"))
+            amount = comparable_amount_usd(
+                scenario_type,
+                scenario_obj,
+                currency,
+                fx_rate_to_usd=fx_rate,
+            )
         when = scraped_at or _text(payload.get("scraped_at")) or utc_now()
+        interval = _optional_text(payload.get("billing_interval") or scenario_obj.get("billing_interval"))
+        scan_id = _optional_int(payload.get("scan_id"))
+        if scan_id is None:
+            row = self.connect().execute(
+                "SELECT scan_id FROM competitors WHERE id = ?",
+                (competitor_id,),
+            ).fetchone()
+            scan_id = _optional_int(row["scan_id"]) if row is not None else None
+        scenario_id = _text(payload.get("scenario_id") or scenario_obj.get("scenario_id"))
         conn = self.connect()
         cur = conn.execute(
             """
             INSERT INTO pricing_scenarios (
                 competitor_id, scenario_type, label, normalized_amount_usd,
-                billing_interval, currency, scenario_json, source_url, scraped_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                billing_interval, currency, scenario_json, source_url, scraped_at,
+                scan_id, scenario_id, price_basis, fx_rate_to_usd, fx_rate_date, is_estimated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 competitor_id,
                 scenario_type,
                 _text(payload.get("label") or scenario_obj.get("label")),
                 _optional_float(amount),
-                _optional_text(payload.get("billing_interval") or scenario_obj.get("billing_interval")),
-                _text(payload.get("currency") or scenario_obj.get("currency") or "USD") or "USD",
+                interval,
+                currency,
                 json.dumps(scenario_obj, ensure_ascii=True, sort_keys=True),
-                _text(payload.get("source_url")),
+                _text(payload.get("source_url") or scenario_obj.get("source_url")),
                 when,
+                scan_id,
+                scenario_id,
+                scenario_basis(scenario_type, interval),
+                fx_rate,
+                _optional_text(payload.get("fx_rate_date") or scenario_obj.get("fx_rate_date")),
+                1 if _truthy(payload.get("is_estimated") or scenario_obj.get("is_estimated")) else 0,
             ),
         )
         conn.commit()
-        return int(cur.lastrowid)
+        new_id = int(cur.lastrowid)
+        if not scenario_id:
+            scenario_id = f"price-{new_id:04d}"
+            conn.execute(
+                "UPDATE pricing_scenarios SET scenario_id = ? WHERE id = ?",
+                (scenario_id, new_id),
+            )
+            conn.commit()
+        return new_id
 
-    def ingest_pricing_data(self, payload: dict[str, Any], *, replace: bool = True) -> dict[str, int]:
-        """Load a Stage 02 ``pricing_data`` object into the database."""
+    def ingest_pricing_data(
+        self,
+        payload: dict[str, Any],
+        *,
+        replace: bool = True,
+        stage_run_number: int | None = None,
+        model_run_id: str | None = None,
+    ) -> dict[str, int]:
+        """Load a Stage 02 ``pricing_data`` object as a new scan. Earlier scans stay."""
+        del replace  # History is kept. The flag remains so older callers still work.
         if not isinstance(payload, dict):
             raise ValueError("pricing_data must be an object")
         competitors = payload.get("competitors")
         if not isinstance(competitors, list):
             raise ValueError("pricing_data.competitors must be a list")
-        if replace:
-            self.clear_scan_data()
         scraped_at = _text(payload.get("scraped_at")) or utc_now()
+        kept, dropped = apply_competitor_caps(competitors)
+        conn = self.connect()
+        cur = conn.execute(
+            """
+            INSERT INTO scan_runs (run_at, stage_run_number, model_run_id, dropped_count)
+            VALUES (?, ?, ?, ?)
+            """,
+            (scraped_at, stage_run_number, model_run_id, dropped),
+        )
+        scan_id = int(cur.lastrowid)
+        conn.commit()
         competitor_count = 0
         scenario_count = 0
-        for item in competitors:
-            if not isinstance(item, dict):
-                continue
-            competitor_id = self.upsert_competitor(item, scraped_at=scraped_at)
+        id_by_name: dict[str, int] = {}
+        for item in kept:
+            row = dict(item)
+            row["scan_id"] = scan_id
+            competitor_id = self.upsert_competitor(row, scraped_at=scraped_at)
+            id_by_name[_text(row.get("name")).casefold()] = competitor_id
             competitor_count += 1
-            scenarios = item.get("pricing_scenarios") or item.get("scenarios") or []
+            scenarios = row.get("pricing_scenarios") or row.get("scenarios") or []
             if isinstance(scenarios, dict):
                 scenarios = _flatten_scenario_arrays(scenarios)
             if not isinstance(scenarios, list):
@@ -407,42 +615,175 @@ class PricingDatabase:
             for scenario in scenarios:
                 if not isinstance(scenario, dict):
                     continue
-                self.add_scenario(competitor_id, scenario, scraped_at=scraped_at)
+                scenario_row = dict(scenario)
+                scenario_row["scan_id"] = scan_id
+                self.add_scenario(competitor_id, scenario_row, scraped_at=scraped_at)
                 scenario_count += 1
-        self.mark_top_three()
-        return {"competitors": competitor_count, "scenarios": scenario_count}
+        self._store_feature_matrix(payload, scan_id, id_by_name)
+        self._store_value_chain(payload, scan_id)
+        self.compute_feature_prevalence(scan_id)
+        counts = self.tier_counts(scan_id)
+        large_cap, small_cap = competitor_caps()
+        conn.execute(
+            """
+            UPDATE scan_runs SET
+                competitor_count = ?, scenario_count = ?,
+                large_competitor_count = ?, smaller_competitor_count = ?,
+                unclassified_competitor_count = ?,
+                large_cap_reached = ?, smaller_cap_reached = ?
+            WHERE id = ?
+            """,
+            (
+                competitor_count,
+                scenario_count,
+                counts["large_well_known"],
+                counts["smaller"],
+                counts["unclassified"],
+                1 if counts["large_well_known"] >= large_cap else 0,
+                1 if counts["smaller"] >= small_cap else 0,
+                scan_id,
+            ),
+        )
+        conn.commit()
+        return {
+            "competitors": competitor_count,
+            "scenarios": scenario_count,
+            "scan_id": scan_id,
+            "dropped": dropped,
+            "large_well_known": counts["large_well_known"],
+            "smaller": counts["smaller"],
+            "unclassified": counts["unclassified"],
+        }
 
     def mark_top_three(self) -> None:
-        """Fill ``is_top_3_largest`` only when a real size signal is present."""
-        conn = self.connect()
-        scored = []
-        for row in self.list_competitors():
-            score = competitor_size_score(row)
-            if score is None:
-                continue
-            scored.append((score, int(row["id"])))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        top_ids = {competitor_id for _score, competitor_id in scored[:3]}
-        for row in conn.execute("SELECT id FROM competitors"):
-            flag = 1 if int(row["id"]) in top_ids else 0
-            conn.execute(
-                "UPDATE competitors SET is_top_3_largest = ? WHERE id = ?",
-                (flag, int(row["id"])),
-            )
-        conn.commit()
+        """Top-three is derived from size_rank. Kept so older callers do not break."""
+        return
 
-    def list_competitors(self) -> list[sqlite3.Row]:
-        return list(self.connect().execute("SELECT * FROM competitors ORDER BY id ASC"))
+    def tier_counts(self, scan_id: int | None = None) -> dict[str, int]:
+        counts = {tier: 0 for tier in COMPETITOR_TIERS}
+        for row in self.list_competitors(scan_id):
+            tier = _text(row["competitor_tier"]) or "unclassified"
+            if tier not in counts:
+                tier = "unclassified"
+            counts[tier] += 1
+        return counts
+
+    def list_competitors(self, scan_id: int | None = None) -> list[sqlite3.Row]:
+        wanted = self.latest_scan_id() if scan_id is None else scan_id
+        if wanted is None:
+            return list(self.connect().execute("SELECT * FROM competitors ORDER BY id ASC"))
+        return list(
+            self.connect().execute(
+                "SELECT * FROM competitors WHERE scan_id = ? ORDER BY id ASC",
+                (wanted,),
+            )
+        )
 
     def list_scenarios(self, competitor_id: int | None = None) -> list[sqlite3.Row]:
+        scan_id = self.latest_scan_id()
         if competitor_id is None:
-            return list(self.connect().execute("SELECT * FROM pricing_scenarios ORDER BY id ASC"))
+            if scan_id is None:
+                return list(self.connect().execute("SELECT * FROM pricing_scenarios ORDER BY id ASC"))
+            return list(
+                self.connect().execute(
+                    "SELECT * FROM pricing_scenarios WHERE scan_id = ? ORDER BY id ASC",
+                    (scan_id,),
+                )
+            )
         return list(
             self.connect().execute(
                 "SELECT * FROM pricing_scenarios WHERE competitor_id = ? ORDER BY id ASC",
                 (competitor_id,),
             )
         )
+
+    def list_features(self, scan_id: int | None = None) -> list[sqlite3.Row]:
+        wanted = self.latest_scan_id() if scan_id is None else scan_id
+        if wanted is None:
+            return list(self.connect().execute("SELECT * FROM features ORDER BY id ASC"))
+        return list(
+            self.connect().execute(
+                "SELECT * FROM features WHERE scan_id = ? ORDER BY id ASC",
+                (wanted,),
+            )
+        )
+
+    def approved_exclusions(self) -> list[sqlite3.Row]:
+        return list(
+            self.connect().execute(
+                "SELECT * FROM exclusion_decisions WHERE status = 'approved' ORDER BY id ASC"
+            )
+        )
+
+    def feature_summary(self, scan_id: int | None = None) -> dict[str, Any]:
+        features = self.list_features(scan_id)
+        counts = self.tier_counts(scan_id)
+        requisite = []
+        white = []
+        stakes = []
+        missing = []
+        ours = self._our_feature_keys(scan_id)
+        for row in features:
+            name = _text(row["name"]) or _text(row["feature_key"])
+            klass = _text(row["commonality_class"])
+            if int(row["requisite"] or 0) == 1:
+                requisite.append(
+                    {
+                        "name": name,
+                        "prevalence_pct": row["prevalence_pct"],
+                        "feature_key": _text(row["feature_key"]),
+                    }
+                )
+                if _text(row["feature_key"]) not in ours and name.casefold() not in ours:
+                    missing.append(name)
+            if klass == "white_space":
+                white.append(name)
+            if klass == "table_stakes":
+                stakes.append(name)
+        return {
+            "feature_count": len(features),
+            "requisite_features": requisite,
+            "white_space_features": white,
+            "table_stakes_features": stakes,
+            "our_gaps": missing,
+            "our_missing_requisites": missing,
+            "our_advantages": [],
+            "scan_id": scan_id if scan_id is not None else self.latest_scan_id(),
+            "large_competitor_count": counts["large_well_known"],
+            "smaller_competitor_count": counts["smaller"],
+            "unclassified_competitor_count": counts["unclassified"],
+        }
+
+    def card_summary_lines(self) -> list[str]:
+        summary = self.feature_summary()
+        large_cap, small_cap = competitor_caps()
+        lines = [
+            (
+                f"Large/well-known: {summary['large_competitor_count']} of {large_cap}. "
+                f"Smaller: {summary['smaller_competitor_count']} of {small_cap}. "
+                f"Unclassified: {summary['unclassified_competitor_count']}."
+            )
+        ]
+        requisite = summary["requisite_features"]
+        if requisite:
+            bits = [
+                f"{item['name']} ({_pct(item['prevalence_pct'])})"
+                for item in requisite
+            ]
+            lines.append(
+                "Requisite features (above "
+                f"{_threshold('FEATURE_REQUISITE_THRESHOLD_PCT', DEFAULT_REQUISITE_PCT):g}% of competitors): "
+                + ", ".join(bits)
+                + "."
+            )
+        else:
+            lines.append("No requisite features were computed for this scan.")
+        missing = summary["our_missing_requisites"]
+        if missing:
+            lines.append("Our plan is missing: " + ", ".join(missing) + ".")
+        elif requisite:
+            lines.append("Our plan covers the requisite features that were checked.")
+        return lines
 
     def competitor_price_map(self, basis: str | None = None) -> dict[int, float]:
         """One comparable USD price per competitor for a single pricing basis."""
@@ -662,16 +1003,20 @@ class PricingDatabase:
     def record_analysis_run(self, analysis: CompetitiveAnalysis | None = None) -> int:
         snapshot = analysis or self.analyze()
         conn = self.connect()
+        payload = snapshot.as_dict()
+        payload["feature_summary"] = self.feature_summary()
+        payload["tier_counts"] = self.tier_counts()
         cur = conn.execute(
             """
-            INSERT INTO analysis_runs (run_at, total_competitors, segmented, summary_json)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO analysis_runs (run_at, total_competitors, segmented, summary_json, scan_id)
+            VALUES (?, ?, ?, ?, ?)
             """,
             (
                 utc_now(),
                 snapshot.stats.count,
                 1 if snapshot.segmented else 0,
-                json.dumps(snapshot.as_dict(), ensure_ascii=True, sort_keys=True),
+                json.dumps(payload, ensure_ascii=True, sort_keys=True),
+                self.latest_scan_id(),
             ),
         )
         conn.commit()
@@ -679,10 +1024,17 @@ class PricingDatabase:
 
     def render_markdown_report(self, analysis: CompetitiveAnalysis | None = None) -> str:
         snapshot = analysis or self.analyze()
+        summary = self.feature_summary()
+        large_cap, small_cap = competitor_caps()
         lines = [
             "## Competitive pricing analysis",
             "",
             f"Competitors analyzed (N): {snapshot.stats.count}",
+            (
+                f"Large/well-known: {summary['large_competitor_count']} of {large_cap}. "
+                f"Smaller: {summary['smaller_competitor_count']} of {small_cap}. "
+                f"Unclassified: {summary['unclassified_competitor_count']}."
+            ),
             "",
             "Price distributions are split by pricing basis. One-time project prices "
             "are never mixed with recurring monthly prices.",
@@ -735,7 +1087,280 @@ class PricingDatabase:
         else:
             lines.extend(["Featured competitors:", ""])
             lines.extend(_featured_blocks(snapshot.featured))
+        lines.extend(self._feature_report_lines())
         return "\n".join(lines).rstrip() + "\n"
+
+    def _feature_report_lines(self) -> list[str]:
+        features = self.list_features()
+        lines = ["", "## Feature commonality", ""]
+        if not features:
+            lines.append("No feature matrix was stored for this scan.")
+            lines.append("")
+            return lines
+        lines.extend(
+            [
+                "| Feature | Prevalence | Large | Smaller | Class | Requisite |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for row in features:
+            lines.append(
+                "| {name} | {prev} | {large} | {small} | {klass} | {req} |".format(
+                    name=_text(row["name"]) or _text(row["feature_key"]),
+                    prev=_pct(row["prevalence_pct"]),
+                    large=_pct(row["prevalence_large_pct"]),
+                    small=_pct(row["prevalence_smaller_pct"]),
+                    klass=_text(row["commonality_class"]) or "n/a",
+                    req="yes" if int(row["requisite"] or 0) else "no",
+                )
+            )
+        summary = self.feature_summary()
+        lines.append("")
+        missing = summary["our_missing_requisites"]
+        if missing:
+            lines.append("Requisite features our planned offer lacks: " + ", ".join(missing) + ".")
+        elif summary["requisite_features"]:
+            lines.append("Our planned offer covers the requisite features that were checked.")
+        lines.append("")
+        return lines
+
+    def _store_feature_matrix(
+        self,
+        payload: dict[str, Any],
+        scan_id: int,
+        id_by_name: dict[str, int],
+    ) -> None:
+        features = payload.get("features")
+        if not isinstance(features, list):
+            features = []
+        conn = self.connect()
+        key_to_id: dict[str, int] = {}
+        for item in features:
+            if not isinstance(item, dict):
+                continue
+            name = _text(item.get("name") or item.get("feature_key"))
+            if not name:
+                continue
+            key = _text(item.get("feature_key")) or re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
+            cur = conn.execute(
+                """
+                INSERT INTO features (scan_id, feature_key, name, description, category, weight)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    scan_id,
+                    key,
+                    name,
+                    _text(item.get("description")),
+                    _text(item.get("category")),
+                    _optional_float(item.get("weight")),
+                ),
+            )
+            key_to_id[key] = int(cur.lastrowid)
+        plan_rows = payload.get("plan_features")
+        if not isinstance(plan_rows, list):
+            plan_rows = []
+        for item in plan_rows:
+            if not isinstance(item, dict):
+                continue
+            key = _text(item.get("feature_key") or item.get("feature"))
+            feature_id = key_to_id.get(key)
+            if feature_id is None:
+                continue
+            coverage = _text(item.get("coverage")).casefold() or "unknown"
+            if coverage not in FEATURE_COVERAGE:
+                coverage = "unknown"
+            owner = _text(item.get("owner")).casefold() or "competitor"
+            if owner not in {"competitor", "ours"}:
+                owner = "competitor"
+            competitor_name = _text(item.get("competitor")).casefold()
+            conn.execute(
+                """
+                INSERT INTO plan_features (
+                    scan_id, scenario_id, feature_id, coverage, note, source_url, owner, competitor_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    scan_id,
+                    _text(item.get("scenario_id")),
+                    feature_id,
+                    coverage,
+                    _text(item.get("note")),
+                    _text(item.get("source_url")),
+                    owner,
+                    id_by_name.get(competitor_name),
+                ),
+            )
+        conn.commit()
+
+    def _store_value_chain(self, payload: dict[str, Any], scan_id: int) -> None:
+        conn = self.connect()
+        steps = payload.get("value_chain_steps") or payload.get("value_chain")
+        if isinstance(steps, dict):
+            steps = steps.get("steps")
+        if isinstance(steps, list):
+            for index, item in enumerate(steps, start=1):
+                if not isinstance(item, dict):
+                    continue
+                players = item.get("players") if isinstance(item.get("players"), list) else []
+                conn.execute(
+                    """
+                    INSERT INTO value_chain_steps (
+                        scan_id, step_id, step_order, name, description, players_json, mapped_at, run_number
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        scan_id,
+                        _text(item.get("step_id")) or f"step-{index:04d}",
+                        _optional_int(item.get("order")) or index,
+                        _text(item.get("name")),
+                        _text(item.get("description")),
+                        json.dumps(players, ensure_ascii=True),
+                        utc_now(),
+                        _optional_int(item.get("run_number")),
+                    ),
+                )
+        players = payload.get("ecosystem_players")
+        if isinstance(players, list):
+            for index, item in enumerate(players, start=1):
+                if not isinstance(item, dict):
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO ecosystem_players (
+                        player_id, name, role_in_chain, classification, partner_type,
+                        controls_budget, controls_customer_relationship, switching_power,
+                        is_control_point, relationship_intent, rationale, competitor_id,
+                        source_url, confidence
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        _text(item.get("player_id")) or f"player-{index:04d}",
+                        _text(item.get("name")),
+                        _text(item.get("role_in_chain")),
+                        _classification(item.get("classification")),
+                        _optional_text(item.get("partner_type")),
+                        1 if _truthy(item.get("controls_budget")) else 0,
+                        1 if _truthy(item.get("controls_customer_relationship")) else 0,
+                        _level3(item.get("switching_power")),
+                        1 if _truthy(item.get("is_control_point")) else 0,
+                        _intent(item.get("relationship_intent")),
+                        _text(item.get("rationale")),
+                        _optional_int(item.get("competitor_id")),
+                        _text(item.get("source_url")),
+                        _level3(item.get("confidence")),
+                    ),
+                )
+        exclusions = payload.get("exclusion_decisions")
+        if isinstance(exclusions, list):
+            for index, item in enumerate(exclusions, start=1):
+                if not isinstance(item, dict):
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO exclusion_decisions (
+                        exclusion_id, what_we_will_not_provide, because, protects_player_id,
+                        stage, decided_by, decided_at, decision_id, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        _text(item.get("exclusion_id")) or f"ex-{index:04d}",
+                        _text(item.get("what_we_will_not_provide")),
+                        _text(item.get("because")),
+                        _optional_text(item.get("protects_player_id")),
+                        _text(item.get("stage")),
+                        _text(item.get("decided_by")),
+                        _optional_text(item.get("decided_at")),
+                        _optional_text(item.get("decision_id")),
+                        _exclusion_status(item.get("status")),
+                    ),
+                )
+        conn.commit()
+
+    def compute_feature_prevalence(self, scan_id: int | None = None) -> None:
+        wanted = scan_id if scan_id is not None else self.latest_scan_id()
+        if wanted is None:
+            return
+        competitors = self.list_competitors(wanted)
+        by_id = {int(row["id"]): row for row in competitors}
+        threshold = _threshold("FEATURE_REQUISITE_THRESHOLD_PCT", DEFAULT_REQUISITE_PCT)
+        stakes = _threshold("FEATURE_TABLE_STAKES_THRESHOLD_PCT", DEFAULT_TABLE_STAKES_PCT)
+        conn = self.connect()
+        for feature in self.list_features(wanted):
+            rows = list(
+                conn.execute(
+                    "SELECT * FROM plan_features WHERE scan_id = ? AND feature_id = ? AND owner = 'competitor'",
+                    (wanted, int(feature["id"])),
+                )
+            )
+            assessed: set[int] = set()
+            has: set[int] = set()
+            large_assessed: set[int] = set()
+            large_has: set[int] = set()
+            small_assessed: set[int] = set()
+            small_has: set[int] = set()
+            for row in rows:
+                competitor_id = _optional_int(row["competitor_id"])
+                if competitor_id is None or competitor_id not in by_id:
+                    continue
+                coverage = _text(row["coverage"])
+                if coverage == "unknown":
+                    continue
+                assessed.add(competitor_id)
+                tier = _text(by_id[competitor_id]["competitor_tier"])
+                if tier == "large_well_known":
+                    large_assessed.add(competitor_id)
+                elif tier == "smaller":
+                    small_assessed.add(competitor_id)
+                if coverage in {"full", "partial"}:
+                    has.add(competitor_id)
+                    if tier == "large_well_known":
+                        large_has.add(competitor_id)
+                    elif tier == "smaller":
+                        small_has.add(competitor_id)
+            prevalence = _ratio(len(has), len(assessed))
+            requisite = 1 if prevalence is not None and prevalence > threshold else 0
+            klass = _commonality(prevalence, threshold, stakes)
+            conn.execute(
+                """
+                UPDATE features SET
+                    competitors_with_feature = ?, competitors_assessed = ?,
+                    prevalence_pct = ?, prevalence_large_pct = ?, prevalence_smaller_pct = ?,
+                    requisite = ?, commonality_class = ?
+                WHERE id = ?
+                """,
+                (
+                    len(has),
+                    len(assessed),
+                    prevalence,
+                    _ratio(len(large_has), len(large_assessed)),
+                    _ratio(len(small_has), len(small_assessed)),
+                    requisite,
+                    klass,
+                    int(feature["id"]),
+                ),
+            )
+        conn.commit()
+
+    def _our_feature_keys(self, scan_id: int | None) -> set[str]:
+        wanted = scan_id if scan_id is not None else self.latest_scan_id()
+        if wanted is None:
+            return set()
+        keys: set[str] = set()
+        rows = self.connect().execute(
+            """
+            SELECT f.feature_key, f.name, p.coverage
+            FROM plan_features p
+            JOIN features f ON f.id = p.feature_id
+            WHERE p.scan_id = ? AND p.owner = 'ours'
+            """,
+            (wanted,),
+        )
+        for row in rows:
+            if _text(row["coverage"]) in {"full", "partial"}:
+                keys.add(_text(row["feature_key"]))
+                keys.add(_text(row["name"]).casefold())
+        return keys
 
 
 def scenario_basis(scenario_type: Any, billing_interval: Any = None) -> str:
@@ -816,11 +1441,17 @@ def stats_from_values(count: int, values: list[float]) -> PriceStats:
     )
 
 
-def comparable_amount_usd(scenario_type: str, scenario: dict[str, Any], currency: Any = None) -> float | None:
+def comparable_amount_usd(
+    scenario_type: str,
+    scenario: dict[str, Any],
+    currency: Any = None,
+    *,
+    fx_rate_to_usd: float | None = None,
+) -> float | None:
     """Pick one comparable USD number from a structured scenario.
 
-    Non-USD currencies are left as-is only when the caller already stored
-    ``normalized_amount_usd``. This helper does not convert live FX rates.
+    A non-USD price is converted only when ``fx_rate_to_usd`` is stored.
+    Without a rate the price stays out of the USD stats.
     """
     code = _text(currency or scenario.get("currency") or "USD").upper() or "USD"
     raw: float | None
@@ -847,9 +1478,12 @@ def comparable_amount_usd(scenario_type: str, scenario: dict[str, Any], currency
         raw = _optional_float(scenario.get("amount") or scenario.get("normalized_amount_usd"))
     if raw is None:
         return None
-    if code != "USD":
+    if code == "USD":
+        return raw
+    rate = fx_rate_to_usd if fx_rate_to_usd is not None else _optional_float(scenario.get("fx_rate_to_usd"))
+    if rate is None or rate <= 0:
         return None
-    return raw
+    return raw * rate
 
 
 def parse_pricing_data_block(text: str) -> dict[str, Any] | None:
@@ -993,10 +1627,16 @@ def _monthly_amount(amount: Any, interval: Any) -> float | None:
         return value
     if name in {"year", "yearly", "annual"}:
         return value / 12.0
+    if name in {"quarter", "quarterly"}:
+        return value / 3.0
+    if name in {"multi_year"}:
+        return value / 24.0
     if name in {"week", "weekly"}:
         return value * 52.0 / 12.0
     if name in {"day", "daily"}:
         return value * 365.0 / 12.0
+    if name in {"one_time"}:
+        return value
     return value
 
 
@@ -1065,3 +1705,155 @@ def _truthy(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return False
+
+
+def competitor_caps() -> tuple[int, int]:
+    return (
+        _env_int("COMPETITOR_LARGE_CAP", DEFAULT_LARGE_CAP),
+        _env_int("COMPETITOR_SMALL_CAP", DEFAULT_SMALL_CAP),
+    )
+
+
+def classify_competitor_tier(payload: dict[str, Any]) -> tuple[str, str]:
+    raw = _text(payload.get("competitor_tier")).casefold().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "large": "large_well_known",
+        "well_known": "large_well_known",
+        "large_well_known": "large_well_known",
+        "smaller": "smaller",
+        "small": "smaller",
+        "unclassified": "unclassified",
+    }
+    if raw in aliases:
+        return aliases[raw], _text(payload.get("tier_basis")) or "provided by the scan"
+    score = competitor_size_score(payload)
+    rank = _optional_int(payload.get("size_rank"))
+    if (rank is not None and 0 < rank <= 10) or (score is not None and score >= 100_000_000):
+        return "large_well_known", "size signal or size rank"
+    if score is not None or _text(payload.get("name")):
+        if score is None and not _text(payload.get("website_url")):
+            return "unclassified", "no size or recognition signal"
+        return "smaller", "named competitor without a large-company signal"
+    return "unclassified", "not enough information to tier"
+
+
+def apply_competitor_caps(competitors: list[Any]) -> tuple[list[dict[str, Any]], int]:
+    large_cap, small_cap = competitor_caps()
+    buckets: dict[str, list[dict[str, Any]]] = {tier: [] for tier in COMPETITOR_TIERS}
+    for item in competitors:
+        if not isinstance(item, dict) or not _text(item.get("name")):
+            continue
+        tier, basis = classify_competitor_tier(item)
+        row = dict(item)
+        row["competitor_tier"] = tier
+        row.setdefault("tier_basis", basis)
+        buckets[tier].append(row)
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    limits = {
+        "large_well_known": large_cap,
+        "smaller": small_cap,
+        "unclassified": small_cap,
+    }
+    for tier in COMPETITOR_TIERS:
+        rows = buckets[tier]
+        rows.sort(key=_support_rank)
+        kept.extend(rows[: limits[tier]])
+        dropped += max(0, len(rows) - limits[tier])
+    return kept, dropped
+
+
+def infer_size_basis(payload: dict[str, Any]) -> str:
+    if parse_size_number(payload.get("estimated_market_cap")) is not None:
+        return "market_cap"
+    if parse_size_number(payload.get("estimated_revenue")) is not None:
+        return "revenue"
+    if _optional_int(payload.get("employee_count")):
+        return "employees"
+    if parse_size_number(payload.get("funding")) is not None:
+        return "funding"
+    return ""
+
+
+def _support_rank(item: dict[str, Any]) -> tuple:
+    score = competitor_size_score(item) or 0.0
+    has_source = 1 if _text(item.get("source_url")) else 0
+    return (-has_source, -score, _text(item.get("name")).casefold())
+
+
+def _commonality(prevalence: float | None, requisite_after: float, stakes_at: float) -> str:
+    if prevalence is None or prevalence <= 0:
+        return "white_space"
+    if prevalence >= stakes_at:
+        return "table_stakes"
+    if prevalence > requisite_after:
+        return "requisite"
+    if prevalence > requisite_after:
+        return "common"
+    return "occasional"
+
+
+def _ratio(part: int, whole: int) -> float | None:
+    if whole <= 0:
+        return None
+    return round((part / whole) * 100.0, 2)
+
+
+def _pct(value: Any) -> str:
+    number = _optional_float(value)
+    if number is None:
+        return "n/a"
+    return f"{number:.0f}%"
+
+
+def _threshold(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _level3(value: Any) -> str:
+    text = _text(value).casefold()
+    if text in {"high", "medium", "low", "unknown"}:
+        return text
+    return "unknown"
+
+
+def _competitor_type(value: Any) -> str:
+    text = _text(value).casefold()
+    if text in {"direct", "indirect", "substitute", "incumbent_manual", "unknown"}:
+        return text
+    return "unknown"
+
+
+def _classification(value: Any) -> str:
+    text = _text(value).casefold()
+    allowed = {"customer", "partner", "complementor", "competitor", "supplier", "regulator", "other"}
+    return text if text in allowed else "other"
+
+
+def _intent(value: Any) -> str:
+    text = _text(value).casefold()
+    allowed = {"sell_to", "partner_with", "compete", "avoid", "neutral"}
+    return text if text in allowed else "neutral"
+
+
+def _exclusion_status(value: Any) -> str:
+    text = _text(value).casefold()
+    allowed = {"proposed", "approved", "rejected", "retired"}
+    return text if text in allowed else "proposed"

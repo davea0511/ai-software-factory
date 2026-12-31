@@ -32,26 +32,35 @@ from pricing_db import PricingDatabase, default_pricing_db_path, parse_pricing_d
 
 logger = logging.getLogger("product_tracker")
 
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "1.2.0"
 DEFAULT_REPOS_DIR = "/srv/factory/repos"
 DEFAULT_ENV_FILE = "/srv/factory/.env"
 DEFAULT_OWNER = "David Austin"
 DEFAULT_PRD_PATH = "docs/PRD.md"
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema" / "PRODUCT_STATE_SCHEMA.yaml"
 
-STAGE_STATUS_VALUES = ("not_started", "running", "succeeded", "failed", "skipped")
-PRODUCT_STATUS_VALUES = (
-    "discovery",
-    "gate_review",
-    "building",
-    "launched",
-    "paused",
-    "killed",
-    "in_play",
-    "on_hold",
-    "pending",
-    "terminated",
+STAGE_STATUS_VALUES = (
+    "not_started",
+    "running",
+    "succeeded",
+    "failed",
+    "skipped",
+    "blocked",
+    "awaiting_review",
 )
+PRODUCT_STATUS_VALUES = ("in_play", "on_hold", "killed", "launched")
+STATUS_MAP = {
+    "discovery": "in_play",
+    "building": "in_play",
+    "gate_review": "in_play",
+    "in_play": "in_play",
+    "paused": "on_hold",
+    "pending": "on_hold",
+    "on_hold": "on_hold",
+    "killed": "killed",
+    "terminated": "killed",
+    "launched": "launched",
+}
 SCENARIO_KEYS = (
     "one_time",
     "recurring",
@@ -250,6 +259,9 @@ def empty_stage_progress() -> dict[str, Any]:
         "artifact_path": None,
         "source_count": 0,
         "summary": "",
+        "artifact_history": [],
+        "model_run_id": None,
+        "deeper_focus": [],
     }
 
 
@@ -286,7 +298,7 @@ def default_product_state(
         "owner": owner.strip() or DEFAULT_OWNER,
         "created_at": now,
         "updated_at": now,
-        "status": "discovery",
+        "status": "in_play",
         "current_track": "A",
         "current_stage": TRACKS["A"][0],
         "next_gate": "08. Human Go/No-Go Review Gate",
@@ -298,6 +310,10 @@ def default_product_state(
         "google_drive_folder_id": google_drive_folder_id,
         "prd_path": DEFAULT_PRD_PATH,
         "prd_version": "0.1.0",
+        "prd_updated_at": None,
+        "prd_commit_sha": None,
+        "source_of_truth": "github",
+        "drive_assets": [],
         "stages": {title: empty_stage_progress() for title in all_stage_titles()},
         "metrics": {
             "target_icp_revenue_min_usd": None,
@@ -309,14 +325,204 @@ def default_product_state(
             "custom_metrics": [],
         },
         "pricing_scenarios": empty_pricing_scenarios(),
+        "pricing_strategy": {
+            "selected_scenario_type": None,
+            "selected_label": "",
+            "positioning": None,
+            "rationale": "",
+            "decided_by": "",
+            "decided_at": None,
+            "decision_id": None,
+        },
+        "pricing_comparison": {
+            "price_basis": "",
+            "our_normalized_amount_usd": None,
+            "market_median_usd": None,
+            "market_low_usd": None,
+            "market_high_usd": None,
+            "percentile_vs_market": None,
+            "analysis_run_id": None,
+            "compared_at": None,
+        },
+        "icp": {"name": "", "description": "", "segment_label": "", "decided_at": None},
+        "feature_summary": {
+            "feature_count": 0,
+            "requisite_features": [],
+            "white_space_features": [],
+            "table_stakes_features": [],
+            "our_gaps": [],
+            "our_missing_requisites": [],
+            "our_advantages": [],
+            "scan_id": None,
+            "large_competitor_count": 0,
+            "smaller_competitor_count": 0,
+            "unclassified_competitor_count": 0,
+        },
+        "value_chain": {
+            "mapped_at": None,
+            "run_number": 0,
+            "step_count": 0,
+            "player_count": 0,
+            "approved_exclusion_count": 0,
+        },
         "decisions": [],
         "open_questions": [],
+        "gate_reviews": [],
+        "pivots": [],
+        "status_history": [],
+        "model_runs": [],
+        "prd_consistency_checks": [],
+        "repo_provisioning": {
+            "created_by": "manual",
+            "created_at": None,
+            "visibility": "private",
+            "default_branch": "main",
+            "auth_method": "fine_grained_token",
+            "last_push_status": "not_configured",
+            "last_push_error": "",
+        },
+        "sources": [],
+        "assumptions": [],
+        "risks": [],
+        "validation_experiments": [],
+        "market": {"target_regions": [], "base_currency": "USD"},
+        "data_freshness": {"pricing_last_scraped_at": None, "stale_after_days": 90},
+        "approvals": [],
+        "manual_steps_remaining": [],
+        "authored_by": "factory_model",
         "sync": {
             "last_synced_at": None,
             "last_commit_sha": None,
             "pending_push": False,
         },
     }
+
+
+def next_decision_id(decisions: list[Any]) -> str:
+    highest = 0
+    for item in decisions:
+        if not isinstance(item, dict):
+            continue
+        raw = str(item.get("decision_id") or "")
+        match = re.fullmatch(r"dec-(\d+)", raw)
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return f"dec-{highest + 1:04d}"
+
+
+def next_gate_id(reviews: list[Any]) -> str:
+    highest = 0
+    for item in reviews:
+        if not isinstance(item, dict):
+            continue
+        match = re.fullmatch(r"gate-(\d+)", str(item.get("gate_id") or ""))
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return f"gate-{highest + 1:04d}"
+
+
+def migrate_product_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade a 1.1.0 product state to 1.2.0 without dropping recorded facts."""
+    migrated = dict(state)
+    old_status = str(migrated.get("status") or "")
+    mapped = STATUS_MAP.get(old_status, old_status if old_status in PRODUCT_STATUS_VALUES else "in_play")
+    migrated["status"] = mapped
+    migrated["schema_version"] = SCHEMA_VERSION
+    defaults = default_product_state(
+        slug=str(migrated.get("slug") or "product"),
+        name=str(migrated.get("name") or migrated.get("slug") or "product"),
+    )
+    for key, value in defaults.items():
+        if key not in migrated or migrated[key] is None:
+            migrated[key] = value
+    stages = migrated.get("stages")
+    if isinstance(stages, dict):
+        for title, entry in list(stages.items()):
+            if not isinstance(entry, dict):
+                stages[title] = empty_stage_progress()
+                continue
+            entry.setdefault("artifact_history", [])
+            entry.setdefault("model_run_id", None)
+            entry.setdefault("deeper_focus", [])
+            if old_status == "gate_review" and title == migrated.get("current_stage"):
+                entry["status"] = "awaiting_review"
+            stages[title] = entry
+    decisions = migrated.get("decisions")
+    if isinstance(decisions, list):
+        rewritten = []
+        for index, item in enumerate(decisions, start=1):
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            raw_id = str(row.get("decision_id") or "")
+            if not re.fullmatch(r"dec-\d+", raw_id):
+                if raw_id.startswith("gate-") and not row.get("gate_id"):
+                    row["gate_id"] = raw_id
+                row["decision_id"] = f"dec-{index:04d}"
+            if not row.get("choice") and row.get("decision"):
+                row["choice"] = row.get("decision")
+            if row.get("choice") == "terminate":
+                row["choice"] = "kill"
+            reason = row.get("reason") if isinstance(row.get("reason"), dict) else {}
+            text = str(reason.get("reason_text") or row.get("rationale") or row.get("choice") or "recorded")
+            row["reason"] = {
+                "reason_category": reason.get("reason_category"),
+                "reason_text": text,
+                "evidence_refs": list(reason.get("evidence_refs") or row.get("evidence_refs") or []),
+                "pattern_ids": list(reason.get("pattern_ids") or []),
+            }
+            row.setdefault("authored_by", "owner")
+            for legacy in ("decision", "decided_at", "approved_changes", "rationale"):
+                row.pop(legacy, None)
+            rewritten.append(row)
+        migrated["decisions"] = rewritten
+    questions = migrated.get("open_questions")
+    if isinstance(questions, list):
+        for item in questions:
+            if isinstance(item, dict):
+                item.setdefault("raised_at", None)
+                item.setdefault("owner", "")
+    scenarios = migrated.get("pricing_scenarios")
+    if isinstance(scenarios, dict):
+        for rows in scenarios.values():
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict) and "target_segment" in row and "plan_audience" not in row:
+                    row["plan_audience"] = row.pop("target_segment")
+    if mapped != old_status and old_status:
+        history = migrated.setdefault("status_history", [])
+        if isinstance(history, list):
+            history.append(
+                {
+                    "from": old_status,
+                    "to": mapped,
+                    "changed_at": utc_now(),
+                    "decision_id": None,
+                }
+            )
+    return migrated
+
+
+def parse_stage_outputs_block(text: str) -> dict[str, Any] | None:
+    if not text:
+        return None
+    marker = "```json stage_outputs"
+    start = text.find(marker)
+    if start == -1:
+        start = text.find("```stage_outputs")
+        marker = "```stage_outputs" if start != -1 else marker
+    if start == -1:
+        return None
+    body_start = start + len(marker)
+    end = text.find("```", body_start)
+    if end == -1:
+        return None
+    try:
+        loaded = json.loads(text[body_start:end].strip())
+    except json.JSONDecodeError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
 
 
 def render_status_md(state: dict[str, Any]) -> str:
@@ -442,7 +648,7 @@ class ProductTracker:
         loaded = yaml.safe_load(self.state_path.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ProductTrackerError("PROJECT_STATE.yaml must be a mapping")
-        return loaded
+        return migrate_product_state(loaded)
 
     def save_state(self, state: dict[str, Any]) -> None:
         problems = validate_product_state(state, load_schema(self.schema_path))
@@ -580,14 +786,22 @@ class ProductTracker:
             state["current_track"] = track
         state["current_stage"] = stage
         state["next_gate"] = _next_gate(state.get("current_track"), stage)
+        if state.get("status") not in {"killed", "launched", "on_hold"}:
+            state["status"] = "in_play"
         if stage in HUMAN_GATES:
-            state["status"] = "gate_review"
+            entry["status"] = "awaiting_review"
+            stages[stage] = entry
+            state["blocked_on"] = f"awaiting review at {stage}"
         elif status == "failed":
             state["blocked_on"] = f"{stage} failed"
         elif status == "succeeded":
             state["blocked_on"] = None
+        if artifact_text:
+            self.apply_stage_outputs(state, stage, artifact_text)
         if artifact_text and stage == "02. Market & Competitor Wide Scan":
-            self.ingest_stage_pricing(artifact_text, event_key=event_key)
+            counts = self.ingest_stage_pricing(artifact_text, event_key=event_key)
+            if counts:
+                self.refresh_pricing_summaries(state)
         self.append_activity("stage", f"{stage} {status}", event_key=event_key)
         return self.commit_and_sync(f"product: {stage} {status}", state)
 
@@ -604,7 +818,7 @@ class ProductTracker:
     ) -> dict[str, Any]:
         state = self.load_state()
         decisions = state.setdefault("decisions", [])
-        decision_id = f"dec-{len(decisions) + 1:04d}"
+        decision_id = next_decision_id(decisions)
         decisions.append(
             {
                 "decision_id": decision_id,
@@ -613,8 +827,14 @@ class ProductTracker:
                 "is_gate": bool(is_gate),
                 "topic": topic,
                 "choice": choice,
-                "rationale": rationale,
+                "reason": {
+                    "reason_category": None,
+                    "reason_text": rationale or choice,
+                    "evidence_refs": [],
+                    "pattern_ids": [],
+                },
                 "decided_by": decided_by,
+                "authored_by": "owner",
                 "quantifiable_impact": quantifiable_impact,
             }
         )
@@ -636,10 +856,11 @@ class ProductTracker:
         db = PricingDatabase(self.pricing_path)
         try:
             db.init()
-            counts = db.ingest_pricing_data(payload, replace=True)
+            counts = db.ingest_pricing_data(payload, replace=False)
             analysis = db.analyze()
             db.record_analysis_run(analysis)
             report = db.render_markdown_report(analysis)
+            self._last_pricing_counts = counts
         finally:
             db.close()
         report_path = self.repo / "docs" / "discovery" / "02-competitive-pricing.md"
@@ -651,6 +872,124 @@ class ProductTracker:
             event_key=pricing_key,
         )
         return counts
+
+    def refresh_pricing_summaries(self, state: dict[str, Any]) -> None:
+        db = PricingDatabase(self.pricing_path)
+        try:
+            db.init()
+            state["feature_summary"] = db.feature_summary()
+            analysis = db.analyze()
+            comparison = state.get("pricing_comparison") if isinstance(state.get("pricing_comparison"), dict) else {}
+            comparison.update(
+                {
+                    "price_basis": analysis.primary_basis,
+                    "market_median_usd": analysis.stats.median,
+                    "market_low_usd": analysis.stats.low,
+                    "market_high_usd": analysis.stats.high,
+                    "compared_at": utc_now(),
+                }
+            )
+            state["pricing_comparison"] = comparison
+            freshness = state.get("data_freshness") if isinstance(state.get("data_freshness"), dict) else {}
+            freshness["pricing_last_scraped_at"] = utc_now()
+            freshness.setdefault("stale_after_days", 90)
+            state["data_freshness"] = freshness
+            state["value_chain"] = {
+                "mapped_at": utc_now(),
+                "run_number": int((state.get("value_chain") or {}).get("run_number") or 0),
+                "step_count": int(db.connect().execute("SELECT COUNT(*) FROM value_chain_steps").fetchone()[0]),
+                "player_count": int(db.connect().execute("SELECT COUNT(*) FROM ecosystem_players").fetchone()[0]),
+                "approved_exclusion_count": len(db.approved_exclusions()),
+            }
+        finally:
+            db.close()
+
+    def apply_stage_outputs(self, state: dict[str, Any], stage: str, artifact_text: str) -> None:
+        payload = parse_stage_outputs_block(artifact_text)
+        entry = state.setdefault("stages", {}).get(stage)
+        if isinstance(entry, dict) and entry.get("artifact_path"):
+            history = entry.setdefault("artifact_history", [])
+            if isinstance(history, list):
+                history.append(
+                    {
+                        "run_number": int(entry.get("run_count") or 0),
+                        "artifact_path": entry.get("artifact_path"),
+                        "run_at": entry.get("last_run_at") or utc_now(),
+                        "summary": entry.get("summary") or "",
+                        "trigger": "deeper" if entry.get("deeper_focus") else "initial",
+                        "status": "current",
+                    }
+                )
+        if not payload:
+            return
+        metrics = payload.get("metrics")
+        if isinstance(metrics, list):
+            custom = state.setdefault("metrics", {}).setdefault("custom_metrics", [])
+            run_number = int(entry.get("run_count") or 0) if isinstance(entry, dict) else 0
+            for item in metrics:
+                if not isinstance(item, dict) or not item.get("name"):
+                    continue
+                custom.append(
+                    {
+                        "name": str(item.get("name")),
+                        "value": item.get("value") if item.get("value") is not None else "",
+                        "unit": str(item.get("unit") or ""),
+                        "stage": stage,
+                        "recorded_at": utc_now(),
+                        "source": str(item.get("source") or "stage_outputs"),
+                        "source_url": str(item.get("source_url") or ""),
+                        "confidence": str(item.get("confidence") or "unknown"),
+                        "run_number": run_number,
+                    }
+                )
+        questions = payload.get("open_questions")
+        if isinstance(questions, list):
+            existing = state.setdefault("open_questions", [])
+            for item in questions:
+                text = item if isinstance(item, str) else (item.get("question") if isinstance(item, dict) else "")
+                if not text:
+                    continue
+                existing.append(
+                    {
+                        "id": f"q-{len(existing) + 1:04d}",
+                        "stage": stage,
+                        "question": str(text),
+                        "status": "open",
+                        "resolved_decision_id": None,
+                        "raised_at": utc_now(),
+                        "owner": "",
+                    }
+                )
+        decisions = payload.get("decisions")
+        if isinstance(decisions, list):
+            rows = state.setdefault("decisions", [])
+            for item in decisions:
+                if not isinstance(item, dict):
+                    continue
+                rows.append(
+                    {
+                        "decision_id": next_decision_id(rows),
+                        "date": utc_now(),
+                        "stage": stage,
+                        "is_gate": False,
+                        "topic": str(item.get("topic") or "stage decision"),
+                        "choice": str(item.get("choice") or ""),
+                        "reason": {
+                            "reason_category": None,
+                            "reason_text": str(item.get("reason") or item.get("rationale") or item.get("choice") or "recorded"),
+                            "evidence_refs": [],
+                            "pattern_ids": [],
+                        },
+                        "decided_by": str(item.get("decided_by") or "factory"),
+                        "authored_by": "factory_model",
+                        "quantifiable_impact": str(item.get("quantifiable_impact") or ""),
+                    }
+                )
+
+    def record_model_run(self, state: dict[str, Any], run: dict[str, Any]) -> None:
+        runs = state.setdefault("model_runs", [])
+        if isinstance(runs, list):
+            runs.append(run)
 
     def sync(self) -> dict[str, Any]:
         state = self.load_state()
@@ -816,7 +1155,13 @@ def maybe_track_card_move(
             state["vikunja_project_id"] = project_id
         state["vikunja_task_id"] = task_id
         if stage in HUMAN_GATES:
-            state["status"] = "gate_review"
+            if state.get("status") not in {"killed", "launched"}:
+                state["status"] = "in_play"
+            stages = state.setdefault("stages", {})
+            entry = stages.get(stage) if isinstance(stages.get(stage), dict) else empty_stage_progress()
+            entry["status"] = "awaiting_review"
+            stages[stage] = entry
+            state["blocked_on"] = f"awaiting review at {stage}"
         tracker.append_activity("card_move", f"Track {track} {stage}")
         tracker.commit_and_sync(f"product: card moved to {stage}", state)
     except Exception:
@@ -943,6 +1288,9 @@ def main(argv: list[str] | None = None) -> int:
     sync_parser = sub.add_parser("sync", help="Retry a pending GitHub push")
     sync_parser.add_argument("--slug", required=True)
 
+    migrate_parser = sub.add_parser("migrate", help="Upgrade PROJECT_STATE.yaml and pricing.db in place")
+    migrate_parser.add_argument("--slug", required=True)
+
     backfill_parser = sub.add_parser("backfill", help="Copy saved stage write-ups into the product repo")
     backfill_parser.add_argument("--slug", required=True)
     backfill_parser.add_argument("--artifacts-dir", required=True)
@@ -982,6 +1330,15 @@ def main(argv: list[str] | None = None) -> int:
                 artifact_text=text,
                 track=args.track or None,
             )
+        elif args.command == "migrate":
+            state = tracker.load_state()
+            db = PricingDatabase(tracker.pricing_path)
+            try:
+                db.init()
+            finally:
+                db.close()
+            tracker.append_activity("migrate", "schema 1.2.0", event_key="migrate:1.2.0")
+            tracker.commit_and_sync("product: migrate schema 1.2.0", state)
         elif args.command == "record-decision":
             tracker.record_decision(
                 topic=args.topic,

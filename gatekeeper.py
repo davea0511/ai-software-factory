@@ -694,6 +694,44 @@ class VikunjaClient:
         logger.info("vikunja attachment uploaded for task %s", task_id)
         return True
 
+    def ensure_bucket(self, project_id: int, view_id: int, title: str) -> tuple[int | None, str]:
+        """Return a bucket id, creating the column when the token is allowed to."""
+        existing = self.find_bucket_id(project_id, view_id, title)
+        if existing is not None:
+            return existing, ""
+        if not self.enabled:
+            return None, "Vikunja API URL or token is unset."
+        response = self._request(
+            "PUT",
+            f"/projects/{project_id}/views/{view_id}/buckets",
+            json={"title": title},
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        if response is None:
+            return None, "Vikunja create-column request failed."
+        if response.status_code in {401, 403}:
+            return None, (
+                "Vikunja refused to create the column. Grant views_buckets_create "
+                "to the hermes-bot token, or add the Killed column yourself."
+            )
+        if response.status_code not in {200, 201}:
+            return None, f"Vikunja create-column failed: HTTP {response.status_code}."
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        bucket_id = payload.get("id") if isinstance(payload, dict) else None
+        if isinstance(bucket_id, int) and bucket_id > 0:
+            return bucket_id, ""
+        found = self.find_bucket_id(project_id, view_id, title)
+        if found is not None:
+            return found, ""
+        return None, "Vikunja created the column but did not return its id."
+
     def find_bucket_id(self, project_id: int, view_id: int, stage: str) -> int | None:
         """Find a Kanban bucket id by stage title."""
         payload = self._get(f"/projects/{project_id}/views/{view_id}/tasks")

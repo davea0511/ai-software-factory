@@ -109,3 +109,9 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/9 for 
 Opened pull request https://github.com/davea0511/ai-software-factory/pull/10, stacked on pull request 9, so each Track A stage can pause for David's decision. The selected Gemini model writes a gate memo. David comments `/gate deeper`, `/gate pivot`, `/gate proceed`, or `/gate terminate` on the Vikunja card. A pivot stays a proposal until `/gate approve-pivot`. The feature stays off unless `FACTORY_DECISION_GATE=true`. Card moves need the Vikunja permission `views_buckets_tasks_update`. The Track A webhook also needs `task.comment.created`.
 
 `python3 -m unittest discover -s tests -v`: 107 tests passed.
+
+## 2026-12-31 (MT) — Schema 1.2.0 and gate reasons
+
+Pull request 9 was merged to main. Pull request 10 now targets main and adds schema 1.2.0. Product status is only `in_play`, `on_hold`, `killed`, or `launched`. Gate commands are `/gate deeper`, `/gate pivot`, `/gate approve-pivot`, `/gate reject-pivot`, `/gate proceed`, `/gate hold`, `/gate resume`, and `/gate kill`. Kill, deeper, pivot, and hold need a reason. Stage 02 keeps scan history, tiers competitors, and marks a feature requisite when more than 30 percent of assessed competitors offer it. Existing product repos upgrade with `product_tracker.py migrate`.
+
+`python3 -m unittest discover -s tests -v`: 117 tests passed.
