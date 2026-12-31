@@ -63,7 +63,7 @@ EXECUTIVE_SUMMARY_END = "<<<END_EXECUTIVE_SUMMARY>>>"
 COMMENT_MARKER_PREFIX = "Factory stage write-up:"
 
 TERMINAL_STAGES = {
-    "09. Graduated to PRD / Archived",
+    "10. Graduated to PRD / Archived",
     "08. Merged & Deployed",
 }
 
@@ -71,12 +71,13 @@ TERMINAL_STAGES = {
 # unless GEMINI_WEB_SEARCH_STAGES names them.
 TRACK_A_DISCOVERY_STAGES = (
     "01. Raw Concept & Thesis",
-    "02. Market & Competitor Wide Scan",
-    "03. ICP & Pain-Point Validation",
-    "04. Unit Economics & Pricing Stress-Test",
-    "05. Technical Feasibility & Moat Audit",
-    "06. Go-to-Market & Distribution Fit",
-    "07. Risk, Legal & Compliance Gate",
+    "02. Market Landscape & Trends",
+    "03. Market & Competitor Wide Scan",
+    "04. ICP & Pain-Point Validation",
+    "05. Unit Economics & Pricing Stress-Test",
+    "06. Technical Feasibility & Moat Audit",
+    "07. Go-to-Market & Distribution Fit",
+    "08. Risk, Legal & Compliance Gate",
 )
 DEFAULT_WEB_SEARCH_STAGES = frozenset(TRACK_A_DISCOVERY_STAGES)
 
@@ -86,7 +87,17 @@ STAGE_BRIEFS: dict[str, str] = {
         "Clarify the raw concept. State the thesis, the problem, who it is for, "
         "and the riskiest assumption. List what must be true for the idea to deserve a market scan."
     ),
-    "02. Market & Competitor Wide Scan": (
+    "02. Market Landscape & Trends": (
+        "Map the market landscape before the competitor scan. Cover value-chain players "
+        "beyond direct competitors: suppliers, channels, partners, complementors, and platform owners. "
+        "Estimate TAM, SAM, and SOM with the method and sources, and keep sourced figures separate from guesses. "
+        "List demand signals and demand drivers. List related and emerging technologies and whether each could help or disrupt. "
+        "List dependencies and contingency factors: hardware, software or platform, economic, political, and regulatory or legal. "
+        "For every factor give a trend (Growing, Stable, Shrinking, or Unknown), evidence with sources, and confidence (high, medium, or low). "
+        "For each dependency note the impact if it shifts and a possible mitigation. "
+        "Hand competitors to the next stage, which goes deeper on competitors."
+    ),
+    "03. Market & Competitor Wide Scan": (
         "Scan the market and competitors. Name the category, real current competitors "
         "and substitutes, public pricing when it is available, and the gaps a new "
         "entrant could occupy. Separate evidence from guesses. "
@@ -102,24 +113,24 @@ STAGE_BRIEFS: dict[str, str] = {
         "summary of the company, the product, the value proposition, estimated market "
         "cap, estimated revenue, employee count, funding, and the target customer."
     ),
-    "03. ICP & Pain-Point Validation": (
+    "04. ICP & Pain-Point Validation": (
         "Define the ideal customer profile and the painful jobs-to-be-done. "
         "Say how the pain would be validated and what would falsify the ICP."
     ),
-    "04. Unit Economics & Pricing Stress-Test": (
+    "05. Unit Economics & Pricing Stress-Test": (
         "Stress-test pricing and unit economics. Cover willingness to pay, current "
         "competitor or substitute prices, cost to serve, gross margin, and the "
         "conditions under which the model breaks."
     ),
-    "05. Technical Feasibility & Moat Audit": (
+    "06. Technical Feasibility & Moat Audit": (
         "Audit technical feasibility and defensibility. Note build complexity, "
         "dependencies, data or distribution moats, and the cheapest proof."
     ),
-    "06. Go-to-Market & Distribution Fit": (
+    "07. Go-to-Market & Distribution Fit": (
         "Propose a go-to-market path. Name the first channel, the buyer, the offer, "
         "and why that channel fits this ICP."
     ),
-    "07. Risk, Legal & Compliance Gate": (
+    "08. Risk, Legal & Compliance Gate": (
         "List material product, legal, privacy, and compliance risks, including "
         "current rules that apply to this product and market. "
         "Flag anything that should block a human Go/No-Go. This is analysis, not legal advice."
@@ -259,11 +270,28 @@ def build_prompt(job: StageJob, prior: list[dict[str, str]], *, web_search: bool
             snippet = (item.get("summary") or item.get("output") or "").strip()
             lines.append(f"- {item.get('stage')}: {snippet[:500]}")
     lines.extend(["", "Stage assignment:", brief])
-    if job.track == "A" and job.stage[:2] in {"01", "02", "03", "04", "05", "06", "07"}:
+    from gatekeeper import stage_key
+
+    key = stage_key(job.stage)
+    if job.track == "A" and key in {
+        "raw_concept",
+        "market_landscape",
+        "competitor_scan",
+        "icp",
+        "unit_economics",
+        "technical_feasibility",
+        "go_to_market",
+        "risk_legal",
+    }:
         lines.extend(_stage_outputs_instructions())
         lines.extend(_exclusion_instructions())
-    if job.stage == "02. Market & Competitor Wide Scan":
+    if key == "market_landscape":
+        lines.extend(_landscape_instructions())
+    if key == "competitor_scan":
         lines.extend(_stage_02_pricing_instructions())
+        lines.append("Use the market landscape findings when they are provided. Go deeper on competitors than that earlier stage.")
+    if key in {"icp", "unit_economics", "technical_feasibility", "risk_legal"}:
+        lines.append("Use the market landscape findings when they are provided: market size, demand drivers, technologies, and dependencies.")
     if web_search:
         lines.extend(
             [
@@ -808,6 +836,9 @@ class StageWorker:
         _track_stage(self.settings, job, "running", event_key=f"stage-run:{run_id}:running")
         use_search = web_search_enabled_for(job.stage, self.settings)
         prompt = build_prompt(job, prior, web_search=use_search)
+        landscape = _landscape_notes(self.settings, job)
+        if landscape:
+            prompt += "\n\nMarket landscape findings from the earlier stage:\n" + landscape
         result = self.gemini.generate(prompt, web_search=use_search)
         if not result.ok:
             self._fail(run_id, job, result.error or "Gemini call failed")
@@ -845,6 +876,7 @@ class StageWorker:
             event_key=f"stage-run:{run_id}:succeeded",
         )
         _post_pricing_card_summary(self.settings, self.vikunja, job)
+        _post_landscape_card_summary(self.settings, self.vikunja, job)
         notes = publish_stage_writeup(
             self.vikunja,
             task_id=job.task_id,
@@ -938,6 +970,45 @@ def job_from_task(task: dict, track: str, stage: str) -> StageJob | None:
     )
 
 
+def _landscape_instructions() -> list[str]:
+    return [
+        "",
+        "Write markdown tables for value-chain players, market size, demand, technologies, and dependencies.",
+        "Keep sourced TAM, SAM, and SOM separate from guesses.",
+        "After the write-up, add a fenced JSON block named landscape_data with keys players, market_size, demand, technologies, and dependencies.",
+        "Each factor needs trend (Growing, Stable, Shrinking, or Unknown), evidence, source_url, and confidence (high, medium, or low).",
+        "```json landscape_data",
+        '{"players": [], "market_size": {"tam": {}, "sam": {}, "som": {}}, "demand": [], "technologies": [], "dependencies": []}',
+        "```",
+    ]
+
+
+def _landscape_notes(settings: Settings, job: StageJob) -> str:
+    from gatekeeper import stage_key
+
+    if stage_key(job.stage) not in {
+        "competitor_scan",
+        "icp",
+        "unit_economics",
+        "technical_feasibility",
+        "risk_legal",
+    }:
+        return ""
+    try:
+        from decision_gate import _tracker_for_job
+        from landscape_stage import landscape_prompt_notes
+    except Exception:
+        return ""
+    tracker = _tracker_for_job(settings, job)
+    if tracker is None:
+        return ""
+    try:
+        return landscape_prompt_notes(tracker)[:4000]
+    except Exception:
+        logger.exception("landscape notes could not be read")
+        return ""
+
+
 def _stage_02_pricing_instructions() -> list[str]:
     return [
         "",
@@ -1014,9 +1085,32 @@ def _exclusion_instructions() -> list[str]:
     ]
 
 
+def _post_landscape_card_summary(settings: Settings, vikunja: VikunjaClient | None, job: StageJob) -> None:
+    from gatekeeper import stage_key
+
+    if stage_key(job.stage) != "market_landscape" or vikunja is None or not vikunja.enabled:
+        return
+    if getattr(settings, "factory_decision_gate", False):
+        return
+    try:
+        from decision_gate import _tracker_for_job
+        from landscape_stage import landscape_card_summary
+    except Exception:
+        logger.exception("landscape card summary could not be imported")
+        return
+    tracker = _tracker_for_job(settings, job)
+    if tracker is None:
+        return
+    summary = landscape_card_summary(tracker)
+    if summary and not vikunja.add_comment(job.task_id, summary):
+        logger.warning("landscape card summary failed for task %s", job.task_id)
+
+
 def _post_pricing_card_summary(settings: Settings, vikunja: VikunjaClient | None, job: StageJob) -> None:
     """List noteworthy features on the Stage 02 card, even when the gate is off."""
-    if job.stage != "02. Market & Competitor Wide Scan" or vikunja is None or not vikunja.enabled:
+    from gatekeeper import stage_key
+
+    if stage_key(job.stage) != "competitor_scan" or vikunja is None or not vikunja.enabled:
         return
     if getattr(settings, "factory_decision_gate", False):
         return

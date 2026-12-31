@@ -4,7 +4,7 @@ This document matches `schema/PRODUCT_STATE_SCHEMA.yaml`. Use it when reading or
 
 The factory's own root `PROJECT_STATE.yaml` is a separate operations file. Product repos use the fields below.
 
-Schema version: `1.4.0`
+Schema version: `1.5.0`
 
 New sections must be added to the schema on purpose. `productState` still allows extra top-level fields so a migration can land before every reader is updated.
 
@@ -72,14 +72,15 @@ Old values are migrated in place: `discovery`, `building`, and `gate_review` bec
 Track A stages:
 
 - `01. Raw Concept & Thesis`
-- `02. Market & Competitor Wide Scan`
-- `03. ICP & Pain-Point Validation`
-- `04. Unit Economics & Pricing Stress-Test`
-- `05. Technical Feasibility & Moat Audit`
-- `06. Go-to-Market & Distribution Fit`
-- `07. Risk, Legal & Compliance Gate`
-- `08. Human Go/No-Go Review Gate`
-- `09. Graduated to PRD / Archived`
+- `02. Market Landscape & Trends`
+- `03. Market & Competitor Wide Scan`
+- `04. ICP & Pain-Point Validation`
+- `05. Unit Economics & Pricing Stress-Test`
+- `06. Technical Feasibility & Moat Audit`
+- `07. Go-to-Market & Distribution Fit`
+- `08. Risk, Legal & Compliance Gate`
+- `09. Human Go/No-Go Review Gate`
+- `10. Graduated to PRD / Archived`
 
 Track B stages:
 
@@ -283,7 +284,7 @@ Kill, deeper, pivot, and hold require a non-empty `reason_text`. The factory mod
 
 ## 11. Competitor database (`data/competitor.db`)
 
-Each product repo stores scraped competitor prices, the feature matrix, and value-chain players in SQLite. A Stage 02 rerun adds a new `scan_id` and keeps earlier scans. Reports read the latest scan.
+Each product repo stores scraped competitor prices, the feature matrix, and value-chain players in SQLite. A Stage 03 competitor-scan rerun adds a new `scan_id` and keeps earlier scans. Stage 02 stores market landscape rows. Reports read the latest scan.
 
 ### 11.1 Table `competitors`
 
@@ -355,6 +356,10 @@ Prevalence counts competitors, not plans. Partial coverage counts as having the 
 
 `ecosystem_players` stores `player_id`, `name`, `role_in_chain`, `classification`, `partner_type`, `controls_budget`, `controls_customer_relationship`, `switching_power`, `is_control_point`, `relationship_intent`, `rationale`, `competitor_id`, `source_url`, `confidence`.
 
+`value_chain_players` stores the Stage 02 landscape players: `player_id`, `name`, `role`, `classification`, `trend`, `evidence`, `source_url`, `confidence`, `recorded_at`. The same players are also copied into `ecosystem_players` so later stages can reuse the existing value-chain table.
+
+`market_factors` stores Stage 02 factors: `factor_id`, `section` (`market_size`, `demand`, `technology`, `dependency`), `name`, `kind`, `detail`, `trend` (`Growing`, `Stable`, `Shrinking`, `Unknown`), `evidence`, `source_url`, `confidence`, `impact`, `mitigation`, `recorded_at`.
+
 `exclusion_decisions` stores deliberate "we will not provide X" rows: `exclusion_id`, `what_we_will_not_provide`, `because`, `protects_player_id`, `stage`, `decided_by`, `decided_at`, `decision_id`, `status` (`proposed`, `approved`, `rejected`, `retired`). Later stages must not propose work that breaks an approved exclusion.
 
 ## 12. Competitive analysis numbers
@@ -376,7 +381,7 @@ For each product, the competitive pricing report shows:
 Existing product repos, including `leanative-com`, upgrade without data loss:
 
 ```bash
-python3 /srv/factory/product_tracker.py migrate --slug leanative-com
+/srv/factory/venv/bin/python /srv/factory/product_tracker.py migrate --slug leanative-com
 ```
 
-That command rewrites old status values, decision ids, reason objects, and feature-summary keys. It renames `data/pricing.db` to `data/competitor.db` with `git mv` so history is kept, adds new columns, and recomputes noteworthy flags. Earlier competitor rows stay. Running it again does not rename a second time or drop rows.
+That command rewrites old status values, decision ids, reason objects, and feature-summary keys. It also remaps old Track A stage titles to the 1.5 numbering and adds `02. Market Landscape & Trends` as not run. It renames `data/pricing.db` to `data/competitor.db` with `git mv` so history is kept, adds new columns, and recomputes noteworthy flags. Earlier competitor rows stay. Running it again does not rename a second time or drop rows.

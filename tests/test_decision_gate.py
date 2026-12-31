@@ -40,7 +40,7 @@ def _task(task_id: int = 11) -> dict:
         "identifier": "IDEA-0011",
         "title": "Neighborhood tool library",
         "project_id": 3,
-        "buckets": [{"id": 4, "title": "02. Market & Competitor Wide Scan", "project_view_id": 20}],
+        "buckets": [{"id": 4, "title": "03. Market & Competitor Wide Scan", "project_view_id": 20}],
     }
 
 
@@ -83,17 +83,17 @@ class GateMemoTests(unittest.TestCase):
                 settings=settings,
                 gemini=gemini,
                 vikunja=None,
-                job=StageJob(11, "IDEA-0011", "Neighborhood tool library", "", "A", "02. Market & Competitor Wide Scan"),
+                job=StageJob(11, "IDEA-0011", "Neighborhood tool library", "", "A", "03. Market & Competitor Wide Scan"),
                 artifact_text="SUMMARY: Scan complete.\nCompetitors listed.",
                 event_key="stage-run:7:succeeded",
             )
-            memo = Path(tmp) / "idea-0011" / "docs" / "discovery" / "02-gate-memo.md"
+            memo = Path(tmp) / "idea-0011" / "docs" / "discovery" / "03-gate-memo.md"
             self.assertTrue(memo.is_file())
             self.assertIn("Patterns worth drilling into", memo.read_text(encoding="utf-8"))
             self.assertTrue(gemini.prompts)
             state = ProductTracker(Path(tmp) / "idea-0011", git_sync=False).load_state()
             self.assertEqual(state["status"], "in_play")
-            self.assertEqual(state["stages"]["02. Market & Competitor Wide Scan"]["status"], "awaiting_review")
+            self.assertEqual(state["stages"]["03. Market & Competitor Wide Scan"]["status"], "awaiting_review")
             self.assertEqual(state["gate_reviews"][-1]["status"], "awaiting_decision")
             self.assertEqual(validate_product_state(state), [])
 
@@ -105,11 +105,11 @@ class GateMemoTests(unittest.TestCase):
                 settings=Settings(product_repos_dir=tmp, factory_decision_gate=False),
                 gemini=gemini,
                 vikunja=None,
-                job=StageJob(11, "IDEA-0011", "Neighborhood tool library", "", "A", "02. Market & Competitor Wide Scan"),
+                job=StageJob(11, "IDEA-0011", "Neighborhood tool library", "", "A", "03. Market & Competitor Wide Scan"),
                 artifact_text="SUMMARY: Scan complete.",
             )
             self.assertEqual(gemini.prompts, [])
-            memo = Path(tmp) / "idea-0011" / "docs" / "discovery" / "02-gate-memo.md"
+            memo = Path(tmp) / "idea-0011" / "docs" / "discovery" / "03-gate-memo.md"
             self.assertFalse(memo.exists())
 
 
@@ -124,13 +124,13 @@ class GateDecisionPathTests(unittest.TestCase):
         )
         tracker = ProductTracker(path, git_sync=False)
         tracker.record_stage(
-            "02. Market & Competitor Wide Scan",
+            "03. Market & Competitor Wide Scan",
             "succeeded",
             summary="Scan complete.",
             artifact_text="SUMMARY: Scan complete.\nPrior scan.",
             track="A",
         )
-        memo = path / "docs" / "discovery" / "02-gate-memo.md"
+        memo = path / "docs" / "discovery" / "03-gate-memo.md"
         memo.write_text("# Gate memo\n\n## Patterns worth drilling into\n- Pricing gap\n", encoding="utf-8")
         return Settings(product_repos_dir=tmp, factory_decision_gate=True), path
 
@@ -176,7 +176,7 @@ class GateDecisionPathTests(unittest.TestCase):
                 decision=GateDecision("pivot", "pricing", "comment"),
                 decided_by="dave",
             )
-            proposal_path = path / "docs" / "discovery" / "02-pivot-proposal.md"
+            proposal_path = path / "docs" / "discovery" / "03-pivot-proposal.md"
             self.assertTrue(proposal_path.is_file())
             prd_before = (path / "docs" / "PRD.md").read_text(encoding="utf-8")
             self.assertNotIn("Updated problem.", prd_before)
@@ -204,7 +204,7 @@ class GateDecisionPathTests(unittest.TestCase):
                 if request.method == "GET" and request.url.path.endswith("/tasks"):
                     return httpx.Response(
                         200,
-                        json=[{"id": 9, "title": "03. ICP & Pain-Point Validation"}],
+                        json=[{"id": 9, "title": "04. ICP & Pain-Point Validation"}],
                     )
                 if request.method == "POST" and "/buckets/" in request.url.path:
                     return httpx.Response(200, json={"task_id": 11})
@@ -227,10 +227,10 @@ class GateDecisionPathTests(unittest.TestCase):
                 decided_by="dave",
             )
             self.assertIsNotNone(job)
-            self.assertEqual(job.stage, "03. ICP & Pain-Point Validation")
+            self.assertEqual(job.stage, "04. ICP & Pain-Point Validation")
             self.assertTrue(any("/buckets/9/tasks" in item for item in calls))
             state = ProductTracker(path, git_sync=False).load_state()
-            self.assertEqual(state["current_stage"], "03. ICP & Pain-Point Validation")
+            self.assertEqual(state["current_stage"], "04. ICP & Pain-Point Validation")
             self.assertEqual(state["decisions"][-1]["choice"], "proceed")
             client.close()
 
@@ -241,7 +241,7 @@ class GateDecisionPathTests(unittest.TestCase):
 
             def handler(request: httpx.Request) -> httpx.Response:
                 if request.method == "GET" and request.url.path.endswith("/tasks"):
-                    return httpx.Response(200, json=[{"id": 9, "title": "03. ICP & Pain-Point Validation"}])
+                    return httpx.Response(200, json=[{"id": 9, "title": "04. ICP & Pain-Point Validation"}])
                 if request.method == "POST":
                     return httpx.Response(403, json={"message": "forbidden"})
                 if request.method == "PUT" and request.url.path.endswith("/comments"):
@@ -283,7 +283,7 @@ class GateDecisionPathTests(unittest.TestCase):
             state = ProductTracker(path, git_sync=False).load_state()
             self.assertEqual(state["status"], "killed")
             self.assertEqual(state["current_stage"], before)
-            self.assertNotEqual(state["current_stage"], "09. Graduated to PRD / Archived")
+            self.assertNotEqual(state["current_stage"], "10. Graduated to PRD / Archived")
             self.assertEqual(state["decisions"][-1]["choice"], "kill")
             self.assertEqual(state["decisions"][-1]["vikunja_target_column"], "Killed")
             ignored = handle_gate_decision(

@@ -2,7 +2,7 @@
 # JSON Schema draft-07, also usable as an OpenAPI components document.
 # Product PROJECT_STATE.yaml files, pricing scenario arrays, and competitor.db
 # tables are all described here. Keep this file as the source of truth.
-# Schema version 1.4.0.
+# Schema version 1.5.0.
 
 $schema: "http://json-schema.org/draft-07/schema#"
 $id: "https://leanative.local/schema/PRODUCT_STATE_SCHEMA.yaml"
@@ -10,7 +10,7 @@ title: Factory Product State Schema
 description: >
   Canonical fields for a per-product PROJECT_STATE.yaml, the seven commerce
   pricing scenario arrays, and the per-product SQLite competitor.db tables.
-  Schema version 1.4.0. New sections must be added to this file on purpose.
+  Schema version 1.5.0. New sections must be added to this file on purpose.
   productState allows extra top-level fields so a later migration can land
   before every reader is updated.
 
@@ -1888,6 +1888,58 @@ definitions:
       summary_json:
         type: string
 
+  pricingDbValueChainPlayer:
+    type: object
+    additionalProperties: false
+    properties:
+      player_id:
+        type: string
+      name:
+        type: string
+      role:
+        type: string
+      classification:
+        type: string
+      trend:
+        type: string
+      evidence:
+        type: string
+      source_url:
+        type: string
+      confidence:
+        $ref: "#/definitions/level3"
+      recorded_at:
+        type: string
+
+  pricingDbMarketFactor:
+    type: object
+    additionalProperties: false
+    properties:
+      factor_id:
+        type: string
+      section:
+        type: string
+      name:
+        type: string
+      kind:
+        type: string
+      detail:
+        type: string
+      trend:
+        type: string
+      evidence:
+        type: string
+      source_url:
+        type: string
+      confidence:
+        $ref: "#/definitions/level3"
+      impact:
+        type: string
+      mitigation:
+        type: string
+      recorded_at:
+        type: string
+
   pricingDb:
     type: object
     additionalProperties: false
@@ -1925,6 +1977,14 @@ definitions:
         type: array
         items:
           $ref: "#/definitions/pricingDbEcosystemPlayer"
+      value_chain_players:
+        type: array
+        items:
+          $ref: "#/definitions/pricingDbValueChainPlayer"
+      market_factors:
+        type: array
+        items:
+          $ref: "#/definitions/pricingDbMarketFactor"
       exclusion_decisions:
         type: array
         items:
