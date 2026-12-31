@@ -733,6 +733,15 @@ class StageWorker:
         if not is_automated_stage(job.stage):
             logger.info("skipping non-automated stage %s for task %s", job.stage, job.task_id)
             return
+        try:
+            from decision_gate import product_is_terminated
+        except Exception:
+            product_is_terminated = None  # type: ignore[assignment]
+        if product_is_terminated and product_is_terminated(
+            self.settings, job.task_id, job.identifier, job.title
+        ):
+            logger.info("skipping terminated product task %s", job.task_id)
+            return
         with self.store.lock:
             active = self.store.active_stage_run(job.task_id, job.stage)
             if active is not None:
@@ -821,6 +830,14 @@ class StageWorker:
             summary=summary,
             artifact_text=artifact_text,
             source_count=len(result.sources),
+            event_key=f"stage-run:{run_id}:succeeded",
+        )
+        _write_decision_gate_memo(
+            self.settings,
+            self.gemini,
+            self.vikunja,
+            job,
+            artifact_text,
             event_key=f"stage-run:{run_id}:succeeded",
         )
         notes = publish_stage_writeup(
@@ -964,6 +981,29 @@ def _stage_02_pricing_instructions() -> list[str]:
         "- scenario_type must be one of: one_time, recurring, tiered, usage_based, hybrid, freemium_or_trial, custom_quote.",
         "- If you cannot collect structured pricing, omit the pricing_data block. Do not invent a fake JSON block.",
     ]
+
+
+def _write_decision_gate_memo(
+    settings: Settings,
+    gemini: GeminiClient,
+    vikunja: VikunjaClient | None,
+    job: StageJob,
+    artifact_text: str,
+    event_key: str | None = None,
+) -> None:
+    try:
+        from decision_gate import after_track_a_stage
+    except Exception:
+        logger.exception("decision gate could not be imported")
+        return
+    after_track_a_stage(
+        settings=settings,
+        gemini=gemini,
+        vikunja=vikunja,
+        job=job,
+        artifact_text=artifact_text,
+        event_key=event_key,
+    )
 
 
 def _track_stage(

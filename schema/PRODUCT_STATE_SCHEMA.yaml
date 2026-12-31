@@ -20,7 +20,7 @@ definitions:
   productStatus:
     type: string
     description: Where the product sits in its life cycle.
-    enum: [discovery, gate_review, building, launched, paused, killed]
+    enum: [discovery, gate_review, building, launched, paused, killed, in_play, on_hold, pending, terminated]
 
   trackId:
     type: string
@@ -489,6 +489,22 @@ definitions:
       quantifiable_impact:
         type: string
         description: Number or measurable effect of the decision, or an empty string.
+      gate_id:
+        type: string
+        description: Gate id when this decision was made at an end-of-phase gate.
+      decision:
+        type: string
+        description: Gate choice, for example deeper, pivot, proceed, terminate, or approve-pivot.
+      pivot_dimensions:
+        type: array
+        description: Strategy, product, features, scope, customer segment, competition, pricing, or partners.
+        items:
+          type: string
+      approved_changes:
+        type: string
+        description: Files applied after a pivot approval, or an empty string.
+      decided_at:
+        $ref: "#/definitions/utcTimestamp"
 
   openQuestion:
     type: object

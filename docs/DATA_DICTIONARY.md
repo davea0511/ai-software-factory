@@ -4,7 +4,7 @@ This document matches `schema/PRODUCT_STATE_SCHEMA.yaml`. Use it when reading or
 
 The factory's own root `PROJECT_STATE.yaml` is a separate operations file. Product repos use the fields below.
 
-Schema version: `1.0.1`
+Schema version: `1.1.0`
 
 ## 1. Product identity
 
@@ -17,7 +17,7 @@ Schema version: `1.0.1`
 | `owner` | string | yes | Person or role that owns the product. |
 | `created_at` | UTC timestamp | yes | When the product record was created. |
 | `updated_at` | UTC timestamp | yes | When the product record last changed. |
-| `status` | enum | yes | `discovery`, `gate_review`, `building`, `launched`, `paused`, or `killed`. |
+| `status` | enum | yes | `discovery`, `gate_review`, `building`, `launched`, `paused`, `killed`, `in_play`, `on_hold`, `pending`, or `terminated`. |
 
 ## 2. Pipeline position
 
@@ -217,6 +217,11 @@ Each item:
 | `rationale` | string | Why that choice was made. |
 | `decided_by` | string | Person or role that decided. |
 | `quantifiable_impact` | string | Number or measurable effect, or an empty string. |
+| `gate_id` | string | Optional gate id when this row is an end-of-phase decision. |
+| `decision` | string | Optional gate choice: `deeper`, `pivot`, `proceed`, `terminate`, or `approve-pivot`. |
+| `pivot_dimensions` | list of strings | Optional pivot dimensions such as strategy, pricing, or customer segment. |
+| `approved_changes` | string | Optional list of files applied after a pivot approval. |
+| `decided_at` | UTC timestamp | Optional time David made the gate decision. |
 
 ## 8. Open questions (`open_questions`)
 

@@ -32,7 +32,7 @@ from pricing_db import PricingDatabase, default_pricing_db_path, parse_pricing_d
 
 logger = logging.getLogger("product_tracker")
 
-SCHEMA_VERSION = "1.0.1"
+SCHEMA_VERSION = "1.1.0"
 DEFAULT_REPOS_DIR = "/srv/factory/repos"
 DEFAULT_ENV_FILE = "/srv/factory/.env"
 DEFAULT_OWNER = "David Austin"
@@ -40,7 +40,18 @@ DEFAULT_PRD_PATH = "docs/PRD.md"
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema" / "PRODUCT_STATE_SCHEMA.yaml"
 
 STAGE_STATUS_VALUES = ("not_started", "running", "succeeded", "failed", "skipped")
-PRODUCT_STATUS_VALUES = ("discovery", "gate_review", "building", "launched", "paused", "killed")
+PRODUCT_STATUS_VALUES = (
+    "discovery",
+    "gate_review",
+    "building",
+    "launched",
+    "paused",
+    "killed",
+    "in_play",
+    "on_hold",
+    "pending",
+    "terminated",
+)
 SCENARIO_KEYS = (
     "one_time",
     "recurring",

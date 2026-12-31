@@ -103,3 +103,9 @@ Opened pull request https://github.com/davea0511/ai-software-factory/pull/8 for 
 Opened pull request https://github.com/davea0511/ai-software-factory/pull/9 for David's review (not merged). The tracker CLI now loads `/srv/factory/.env` without overriding variables already set. Each action makes one commit, and a successful push leaves local HEAD matching origin. `last_commit_sha` is redefined as the previous content commit because a commit cannot store its own hash. Activity log appends skip only a retried event that carries the same idempotency key. Competitive stats stay split by pricing basis, and a competitor is labeled largest only when a size signal exists. After deploy, copy the updated tracker, pricing, stage executor, and schema files, then restart `factory-runner.service`. Do not rewrite the leanative.com product repo history; one normal sync after deploy writes corrected `PROJECT_STATE.yaml`.
 
 `python3 -m unittest discover -s tests -v`: 99 tests passed.
+
+## 2026-12-31 (MT) — End-of-phase decision gate
+
+Opened a stacked pull request on top of pull request 9 so each Track A stage can pause for David's decision. The selected Gemini model writes a gate memo. David comments `/gate deeper`, `/gate pivot`, `/gate proceed`, or `/gate terminate` on the Vikunja card. A pivot stays a proposal until `/gate approve-pivot`. The feature stays off unless `FACTORY_DECISION_GATE=true`. Card moves need the Vikunja permission `views_buckets_tasks_update`. The Track A webhook also needs `task.comment.created`.
+
+`python3 -m unittest discover -s tests -v`: 107 tests passed.
