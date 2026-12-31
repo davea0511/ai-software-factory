@@ -32,7 +32,7 @@ from competitor_db import PricingDatabase, default_competitor_db_path, parse_pri
 
 logger = logging.getLogger("product_tracker")
 
-SCHEMA_VERSION = "1.5.1"
+SCHEMA_VERSION = "1.6.0"
 DEFAULT_REPOS_DIR = "/srv/factory/repos"
 DEFAULT_ENV_FILE = "/srv/factory/.env"
 DEFAULT_OWNER = "David Austin"
@@ -303,7 +303,11 @@ def default_product_state(
         "status": "in_play",
         "current_track": "A",
         "current_stage": TRACKS["A"][0],
-        "next_gate": "09. Human Go/No-Go Review Gate",
+        "next_gate": "10. Human Go/No-Go Review Gate",
+        "key_differentiators": [],
+        "parent_product_slug": "",
+        "parent_task_id": None,
+        "repo_needed": False,
         "blocked_on": None,
         "github_repo": github_repo,
         "vikunja_project_id": vikunja_project_id,
@@ -422,46 +426,57 @@ def next_gate_id(reviews: list[Any]) -> str:
     return f"gate-{highest + 1:04d}"
 
 
-def _remap_track_a_stages(state: dict[str, Any]) -> None:
-    """Move old Track A titles to the 1.5 numbering. Safe to run twice."""
-    from gatekeeper import TRACK_A_TITLE_REMAP, TRACKS
+def _apply_title_remap(state: dict[str, Any], remap: dict[str, str], inserted: str) -> None:
+    from gatekeeper import TRACKS
 
     stages = state.get("stages")
     if not isinstance(stages, dict):
         return
-    already = "02. Market Landscape & Trends" in stages and "03. Market & Competitor Wide Scan" in stages
-    if not already and "02. Market & Competitor Wide Scan" in stages:
-        remapped: dict[str, Any] = {}
-        for title, entry in stages.items():
-            remapped[TRACK_A_TITLE_REMAP.get(title, title)] = entry
-        for title in TRACKS["A"]:
-            remapped.setdefault(title, empty_stage_progress())
-        landscape = remapped.get("02. Market Landscape & Trends")
-        if isinstance(landscape, dict) and landscape.get("status") != "not_started":
-            # A freshly inserted landscape stage has not run.
-            if not landscape.get("artifact_path") and not landscape.get("run_count"):
-                landscape["status"] = "not_started"
-        remapped["02. Market Landscape & Trends"] = remapped.get("02. Market Landscape & Trends") or empty_stage_progress()
-        state["stages"] = remapped
-        state["stage_title_history"] = [
-            {"from": old, "to": new} for old, new in TRACK_A_TITLE_REMAP.items()
-        ]
+    remapped: dict[str, Any] = {}
+    for title, entry in stages.items():
+        dest = remap.get(title, title)
+        if dest in remapped and title not in remap:
+            continue
+        remapped[dest] = entry
+    for title in TRACKS["A"]:
+        remapped.setdefault(title, empty_stage_progress())
+    fresh = remapped.get(inserted)
+    if isinstance(fresh, dict) and not fresh.get("artifact_path") and not fresh.get("run_count"):
+        fresh["status"] = "not_started"
+    remapped[inserted] = remapped.get(inserted) or empty_stage_progress()
+    state["stages"] = remapped
+    history = state.get("stage_title_history")
+    if not isinstance(history, list):
+        history = []
+    history.extend({"from": old, "to": new} for old, new in remap.items())
+    state["stage_title_history"] = history
     current = str(state.get("current_stage") or "")
-    if current in TRACK_A_TITLE_REMAP and "02. Market Landscape & Trends" in (state.get("stages") or {}):
-        # Only rewrite current_stage when the old competitor-scan title is still stored.
-        if current == "02. Market & Competitor Wide Scan" or current in TRACK_A_TITLE_REMAP:
-            if not already or current in TRACK_A_TITLE_REMAP:
-                state["current_stage"] = TRACK_A_TITLE_REMAP.get(current, current)
+    if current in remap:
+        state["current_stage"] = remap[current]
     next_gate = str(state.get("next_gate") or "")
-    if next_gate in TRACK_A_TITLE_REMAP:
-        state["next_gate"] = TRACK_A_TITLE_REMAP[next_gate]
+    if next_gate in remap:
+        state["next_gate"] = remap[next_gate]
     for collection in ("decisions", "open_questions", "gate_reviews"):
         rows = state.get(collection)
         if not isinstance(rows, list):
             continue
         for row in rows:
-            if isinstance(row, dict) and row.get("stage") in TRACK_A_TITLE_REMAP:
-                row["stage"] = TRACK_A_TITLE_REMAP[str(row.get("stage"))]
+            if isinstance(row, dict) and row.get("stage") in remap:
+                row["stage"] = remap[str(row.get("stage"))]
+
+
+def _remap_track_a_stages(state: dict[str, Any]) -> None:
+    """Move old Track A titles forward. Safe to run twice."""
+    from gatekeeper import TRACK_A_TITLE_REMAP, TRACK_A_TITLE_REMAP_150
+
+    stages = state.get("stages")
+    if not isinstance(stages, dict):
+        return
+    if "02. Market & Competitor Wide Scan" in stages and "02. Market Landscape & Trends" not in stages:
+        _apply_title_remap(state, TRACK_A_TITLE_REMAP_150, "02. Market Landscape & Trends")
+        stages = state.get("stages") if isinstance(state.get("stages"), dict) else {}
+    if "04. ICP & Pain-Point Validation" in stages:
+        _apply_title_remap(state, TRACK_A_TITLE_REMAP, "04. Key Differentiator Stress-Test")
 
 
 def migrate_product_state(state: dict[str, Any]) -> dict[str, Any]:
@@ -869,6 +884,8 @@ class ProductTracker:
 
         if artifact_text and stage_key(stage) == "market_landscape":
             self.ingest_landscape(artifact_text)
+        if artifact_text and stage_key(stage) == "differentiator":
+            self.ingest_differentiator(artifact_text)
         if artifact_text and stage_key(stage) == "competitor_scan":
             counts = self.ingest_stage_pricing(artifact_text, event_key=event_key, gemini=gemini)
             if counts:
@@ -919,11 +936,18 @@ class ProductTracker:
 
         if stage_key(stage) == "market_landscape":
             filename = "02-market-landscape-trends.md"
+        elif stage_key(stage) == "differentiator":
+            filename = "04-key-differentiator-stress-test.md"
         else:
             filename = _SAFE_FILE.sub("-", stage).strip("-").lower() + ".md"
         path = discovery / filename
         path.write_text(text, encoding="utf-8")
         return f"docs/discovery/{filename}"
+
+    def ingest_differentiator(self, artifact_text: str) -> None:
+        from differentiator_stage import ingest_differentiator_writeup
+
+        ingest_differentiator_writeup(self, artifact_text)
 
     def ingest_landscape(self, artifact_text: str) -> None:
         from landscape_stage import ingest_landscape_writeup
@@ -1130,6 +1154,73 @@ class ProductTracker:
         self.post_landscape_card_summary()
         self._maybe_write_landscape_gate_memo(text)
         return self.load_state()
+
+    def backfill_differentiator(self) -> dict[str, Any]:
+        """Run Stage 04 without moving the card. Posts the card summary when Vikunja is configured."""
+        from stage_executor import GeminiClient, StageJob, build_prompt
+        from differentiator_stage import differentiator_business_context
+
+        state = self.load_state()
+        stage = "04. Key Differentiator Stress-Test"
+        entry = (state.get("stages") or {}).get(stage) or empty_stage_progress()
+        if entry.get("status") == "succeeded" and entry.get("artifact_path"):
+            self.post_differentiator_card_summary()
+            return self.load_state()
+        previous_stage = str(state.get("current_stage") or "")
+        gemini = GeminiClient(os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"))
+        job = StageJob(0, str(state.get("product_id") or ""), str(state.get("name") or ""), "", "A", stage)
+        prompt = build_prompt(job, [], web_search=True)
+        context = differentiator_business_context(self)
+        if context:
+            prompt = context + "\n\n" + prompt
+        result = gemini.generate(prompt, web_search=True)
+        text = result.text if result.ok else "SUMMARY: Differentiator backfill did not return text.\n"
+        self.record_stage(stage, "succeeded" if result.ok else "failed", summary="Differentiator backfill.", artifact_text=text, track="A")
+        state = self.load_state()
+        if previous_stage and previous_stage != stage:
+            state["current_stage"] = previous_stage
+            self.append_activity("backfill", "differentiator stage recorded without moving the card")
+            self.commit_and_sync("product: differentiator backfill", state)
+        self.post_differentiator_card_summary()
+        return self.load_state()
+
+    def reparse_differentiator(self) -> dict[str, Any]:
+        from differentiator_stage import find_saved_differentiator_output
+
+        text = find_saved_differentiator_output(self)
+        if not text:
+            raise ProductTrackerError(
+                "Saved differentiator output was not found. The raw stage write-up was not saved, so it cannot be reparsed."
+            )
+        previous = str(self.load_state().get("current_stage") or "")
+        self.ingest_differentiator(text)
+        state = self.load_state()
+        if previous:
+            state["current_stage"] = previous
+        self.append_activity("reparse", "differentiator output reparsed without calling Gemini")
+        self.commit_and_sync("product: reparse differentiator", state)
+        self.post_differentiator_card_summary()
+        return self.load_state()
+
+    def post_differentiator_card_summary(self) -> bool:
+        try:
+            from gatekeeper import VikunjaClient
+            from differentiator_stage import differentiator_card_summary
+
+            state = self.load_state()
+            task_id = state.get("vikunja_task_id")
+            if not isinstance(task_id, int) or isinstance(task_id, bool) or task_id <= 0:
+                return False
+            client = VikunjaClient(os.environ.get("VIKUNJA_API_URL", ""), os.environ.get("VIKUNJA_API_TOKEN", ""))
+            if not client.enabled:
+                return False
+            summary = differentiator_card_summary(self)
+            if not summary:
+                return False
+            return bool(client.add_comment(task_id, summary))
+        except Exception:
+            logger.exception("differentiator card summary could not be posted")
+            return False
 
     def reparse_landscape(self) -> dict[str, Any]:
         """Rebuild the landscape DB and report from saved raw output. Does not call Gemini."""
@@ -1588,6 +1679,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     reparse_parser.add_argument("--slug", required=True)
 
+    diff_parser = sub.add_parser(
+        "backfill-differentiator",
+        help="Run the key differentiator stage without moving the card",
+    )
+    diff_parser.add_argument("--slug", required=True)
+
+    diff_reparse = sub.add_parser(
+        "reparse-differentiator",
+        help="Rebuild the differentiator report from saved stage output without calling Gemini",
+    )
+    diff_reparse.add_argument("--slug", required=True)
+
     backfill_parser = sub.add_parser("backfill", help="Copy saved stage write-ups into the product repo")
     backfill_parser.add_argument("--slug", required=True)
     backfill_parser.add_argument("--artifacts-dir", required=True)
@@ -1633,6 +1736,10 @@ def main(argv: list[str] | None = None) -> int:
             tracker.backfill_landscape()
         elif args.command == "reparse-landscape":
             tracker.reparse_landscape()
+        elif args.command == "backfill-differentiator":
+            tracker.backfill_differentiator()
+        elif args.command == "reparse-differentiator":
+            tracker.reparse_differentiator()
         elif args.command == "record-decision":
             tracker.record_decision(
                 topic=args.topic,

@@ -136,4 +136,4 @@ Opened a follow-up after pull request 13 merged. Track A now has a new Stage 02,
 
 ## 2026-12-31 (MT) — Landscape backfill fixes
 
-Opened a follow-up after pull request 14 merged. The landscape parser now accepts the key names Gemini actually returned, the prompt lists the exact keys, the backfill posts the card summary, and a reparse command rebuilds the report from the saved write-up without calling Gemini. Schema version is 1.5.1.
+Opened a follow-up after pull request 14 merged. The landscape parser now accepts the key names Gemini actually returned, the prompt lists the exact keys, the backfill posts the card summary, and a reparse command rebuilds the report from the saved write-up without calling Gemini. Schema version is 1.6.0.

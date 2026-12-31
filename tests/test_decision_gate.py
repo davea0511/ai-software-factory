@@ -204,7 +204,7 @@ class GateDecisionPathTests(unittest.TestCase):
                 if request.method == "GET" and request.url.path.endswith("/tasks"):
                     return httpx.Response(
                         200,
-                        json=[{"id": 9, "title": "04. ICP & Pain-Point Validation"}],
+                        json=[{"id": 9, "title": "04. Key Differentiator Stress-Test"}],
                     )
                 if request.method == "POST" and "/buckets/" in request.url.path:
                     return httpx.Response(200, json={"task_id": 11})
@@ -227,10 +227,10 @@ class GateDecisionPathTests(unittest.TestCase):
                 decided_by="dave",
             )
             self.assertIsNotNone(job)
-            self.assertEqual(job.stage, "04. ICP & Pain-Point Validation")
+            self.assertEqual(job.stage, "04. Key Differentiator Stress-Test")
             self.assertTrue(any("/buckets/9/tasks" in item for item in calls))
             state = ProductTracker(path, git_sync=False).load_state()
-            self.assertEqual(state["current_stage"], "04. ICP & Pain-Point Validation")
+            self.assertEqual(state["current_stage"], "04. Key Differentiator Stress-Test")
             self.assertEqual(state["decisions"][-1]["choice"], "proceed")
             client.close()
 
@@ -241,7 +241,7 @@ class GateDecisionPathTests(unittest.TestCase):
 
             def handler(request: httpx.Request) -> httpx.Response:
                 if request.method == "GET" and request.url.path.endswith("/tasks"):
-                    return httpx.Response(200, json=[{"id": 9, "title": "04. ICP & Pain-Point Validation"}])
+                    return httpx.Response(200, json=[{"id": 9, "title": "05. ICP & Pain-Point Validation"}])
                 if request.method == "POST":
                     return httpx.Response(403, json={"message": "forbidden"})
                 if request.method == "PUT" and request.url.path.endswith("/comments"):
@@ -283,7 +283,7 @@ class GateDecisionPathTests(unittest.TestCase):
             state = ProductTracker(path, git_sync=False).load_state()
             self.assertEqual(state["status"], "killed")
             self.assertEqual(state["current_stage"], before)
-            self.assertNotEqual(state["current_stage"], "10. Graduated to PRD / Archived")
+            self.assertNotEqual(state["current_stage"], "11. Graduated to PRD / Archived")
             self.assertEqual(state["decisions"][-1]["choice"], "kill")
             self.assertEqual(state["decisions"][-1]["vikunja_target_column"], "Killed")
             ignored = handle_gate_decision(

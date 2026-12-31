@@ -109,7 +109,7 @@ class HealthAndBindTests(unittest.TestCase):
         self.assertFalse(settings.gemini_web_search)
         with temporary_env(
             GEMINI_WEB_SEARCH="on",
-            GEMINI_WEB_SEARCH_STAGES="3. Market & Competitor Wide Scan, 08. Risk, Legal & Compliance Gate",
+            GEMINI_WEB_SEARCH_STAGES="3. Market & Competitor Wide Scan, 09. Risk, Legal & Compliance Gate",
         ):
             settings = Settings.from_env()
         self.assertTrue(settings.gemini_web_search)
@@ -117,7 +117,7 @@ class HealthAndBindTests(unittest.TestCase):
             settings.gemini_web_search_stages,
             (
                 "03. Market & Competitor Wide Scan",
-                "08. Risk, Legal & Compliance Gate",
+                "09. Risk, Legal & Compliance Gate",
             ),
         )
         with temporary_env(GEMINI_WEB_SEARCH="maybe"):

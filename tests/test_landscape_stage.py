@@ -51,11 +51,11 @@ class LandscapeTests(unittest.TestCase):
                     "summary": "old scan",
                 },
                 "03. ICP & Pain-Point Validation": {
-                    **raw["stages"]["04. ICP & Pain-Point Validation"],
+                    **raw["stages"]["05. ICP & Pain-Point Validation"],
                     "status": "succeeded",
                 },
                 "04. Unit Economics & Pricing Stress-Test": {
-                    **raw["stages"]["05. Unit Economics & Pricing Stress-Test"],
+                    **raw["stages"]["06. Unit Economics & Pricing Stress-Test"],
                     "status": "succeeded",
                 },
             }
@@ -65,11 +65,13 @@ class LandscapeTests(unittest.TestCase):
             tracker = ProductTracker(path, git_sync=False)
             tracker.migrate()
             state = tracker.load_state()
-            self.assertEqual(state["schema_version"], "1.5.1")
+            self.assertEqual(state["schema_version"], "1.6.0")
             self.assertEqual(state["stages"]["02. Market Landscape & Trends"]["status"], "not_started")
             self.assertEqual(state["stages"]["03. Market & Competitor Wide Scan"]["summary"], "old scan")
-            self.assertEqual(state["stages"]["05. Unit Economics & Pricing Stress-Test"]["status"], "succeeded")
-            self.assertEqual(state["current_stage"], "05. Unit Economics & Pricing Stress-Test")
+            self.assertEqual(state["stages"]["04. Key Differentiator Stress-Test"]["status"], "not_started")
+            self.assertEqual(state["stages"]["05. ICP & Pain-Point Validation"]["status"], "succeeded")
+            self.assertEqual(state["stages"]["06. Unit Economics & Pricing Stress-Test"]["status"], "succeeded")
+            self.assertEqual(state["current_stage"], "06. Unit Economics & Pricing Stress-Test")
             self.assertNotIn("02. Market & Competitor Wide Scan", state["stages"])
             tracker.migrate()
             again = tracker.load_state()
@@ -168,13 +170,13 @@ class LandscapeTests(unittest.TestCase):
             canonical = path / "docs" / "discovery" / "02-market-landscape-trends.md"
             canonical.write_text("# old report\n", encoding="utf-8")
             state = tracker.load_state()
-            state["current_stage"] = "05. Unit Economics & Pricing Stress-Test"
+            state["current_stage"] = "06. Unit Economics & Pricing Stress-Test"
             tracker.save_state(state)
             tracker.reparse_landscape()
             report = canonical.read_text(encoding="utf-8")
             self.assertIn("tool sharing", report)
             self.assertFalse(stray.exists())
-            self.assertEqual(tracker.load_state()["current_stage"], "05. Unit Economics & Pricing Stress-Test")
+            self.assertEqual(tracker.load_state()["current_stage"], "06. Unit Economics & Pricing Stress-Test")
 
     def test_migrate_removes_the_stray_landscape_copy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -239,7 +241,7 @@ class LandscapeTests(unittest.TestCase):
                 track="A",
             )
             state = tracker.load_state()
-            state["current_stage"] = "05. Unit Economics & Pricing Stress-Test"
+            state["current_stage"] = "06. Unit Economics & Pricing Stress-Test"
             tracker.save_state(state)
             posted: list[tuple[int, str]] = []
 
@@ -267,7 +269,7 @@ class LandscapeTests(unittest.TestCase):
             self.assertEqual(posted[0][0], 10)
             self.assertIn("Market landscape summary", posted[0][1])
             self.assertIn("tool sharing", posted[0][1])
-            self.assertEqual(tracker.load_state()["current_stage"], "05. Unit Economics & Pricing Stress-Test")
+            self.assertEqual(tracker.load_state()["current_stage"], "06. Unit Economics & Pricing Stress-Test")
 
     def test_bucket_plan_is_idempotent(self) -> None:
         old = [{"title": "02. Market & Competitor Wide Scan"}]

@@ -4,7 +4,7 @@ This document matches `schema/PRODUCT_STATE_SCHEMA.yaml`. Use it when reading or
 
 The factory's own root `PROJECT_STATE.yaml` is a separate operations file. Product repos use the fields below.
 
-Schema version: `1.5.1`
+Schema version: `1.6.0`
 
 New sections must be added to the schema on purpose. `productState` still allows extra top-level fields so a migration can land before every reader is updated.
 
@@ -76,13 +76,14 @@ Track A stages:
 - `01. Raw Concept & Thesis`
 - `02. Market Landscape & Trends`
 - `03. Market & Competitor Wide Scan`
-- `04. ICP & Pain-Point Validation`
-- `05. Unit Economics & Pricing Stress-Test`
-- `06. Technical Feasibility & Moat Audit`
-- `07. Go-to-Market & Distribution Fit`
-- `08. Risk, Legal & Compliance Gate`
-- `09. Human Go/No-Go Review Gate`
-- `10. Graduated to PRD / Archived`
+- `04. Key Differentiator Stress-Test`
+- `05. ICP & Pain-Point Validation`
+- `06. Unit Economics & Pricing Stress-Test`
+- `07. Technical Feasibility & Moat Audit`
+- `08. Go-to-Market & Distribution Fit`
+- `09. Risk, Legal & Compliance Gate`
+- `10. Human Go/No-Go Review Gate`
+- `11. Graduated to PRD / Archived`
 
 Track B stages:
 

@@ -64,7 +64,7 @@ EXECUTIVE_SUMMARY_END = "<<<END_EXECUTIVE_SUMMARY>>>"
 COMMENT_MARKER_PREFIX = "Factory stage write-up:"
 
 TERMINAL_STAGES = {
-    "10. Graduated to PRD / Archived",
+    "11. Graduated to PRD / Archived",
     "08. Merged & Deployed",
 }
 
@@ -74,11 +74,12 @@ TRACK_A_DISCOVERY_STAGES = (
     "01. Raw Concept & Thesis",
     "02. Market Landscape & Trends",
     "03. Market & Competitor Wide Scan",
-    "04. ICP & Pain-Point Validation",
-    "05. Unit Economics & Pricing Stress-Test",
-    "06. Technical Feasibility & Moat Audit",
-    "07. Go-to-Market & Distribution Fit",
-    "08. Risk, Legal & Compliance Gate",
+    "04. Key Differentiator Stress-Test",
+    "05. ICP & Pain-Point Validation",
+    "06. Unit Economics & Pricing Stress-Test",
+    "07. Technical Feasibility & Moat Audit",
+    "08. Go-to-Market & Distribution Fit",
+    "09. Risk, Legal & Compliance Gate",
 )
 DEFAULT_WEB_SEARCH_STAGES = frozenset(TRACK_A_DISCOVERY_STAGES)
 
@@ -114,24 +115,33 @@ STAGE_BRIEFS: dict[str, str] = {
         "summary of the company, the product, the value proposition, estimated market "
         "cap, estimated revenue, employee count, funding, and the target customer."
     ),
-    "04. ICP & Pain-Point Validation": (
+    "04. Key Differentiator Stress-Test": (
+        "Take a challenger role. Evaluate whether the expected key differentiators would have the desired impact. "
+        "Use differentiators stated in Stage 01, the PRD, or the analysis focus, and propose others from the landscape and competitor gaps. "
+        "For each one, name the type, the assumptions it depends on, historical analogs with sources and lessons, and a trend check against Stage 02 market factors and Stage 03 feature trends. "
+        "For each assumption give a verdict (supported, unsupported, or unknown), evidence, and confidence. "
+        "For each unverified assumption, prefer existing data, otherwise a data-collection method, otherwise a quick MVP in a small ecosystem with scope, success metric, time, and cost. "
+        "Give an overall impact rating and a recommendation: keep, strengthen, replace, or drop. "
+        "Suggest additional or alternative differentiators worth testing. Do not start an MVP. A person decides that at the gate."
+    ),
+    "05. ICP & Pain-Point Validation": (
         "Define the ideal customer profile and the painful jobs-to-be-done. "
         "Say how the pain would be validated and what would falsify the ICP."
     ),
-    "05. Unit Economics & Pricing Stress-Test": (
+    "06. Unit Economics & Pricing Stress-Test": (
         "Stress-test pricing and unit economics. Cover willingness to pay, current "
         "competitor or substitute prices, cost to serve, gross margin, and the "
         "conditions under which the model breaks."
     ),
-    "06. Technical Feasibility & Moat Audit": (
+    "07. Technical Feasibility & Moat Audit": (
         "Audit technical feasibility and defensibility. Note build complexity, "
         "dependencies, data or distribution moats, and the cheapest proof."
     ),
-    "07. Go-to-Market & Distribution Fit": (
+    "08. Go-to-Market & Distribution Fit": (
         "Propose a go-to-market path. Name the first channel, the buyer, the offer, "
         "and why that channel fits this ICP."
     ),
-    "08. Risk, Legal & Compliance Gate": (
+    "09. Risk, Legal & Compliance Gate": (
         "List material product, legal, privacy, and compliance risks, including "
         "current rules that apply to this product and market. "
         "Flag anything that should block a human Go/No-Go. This is analysis, not legal advice."
@@ -278,6 +288,7 @@ def build_prompt(job: StageJob, prior: list[dict[str, str]], *, web_search: bool
         "raw_concept",
         "market_landscape",
         "competitor_scan",
+        "differentiator",
         "icp",
         "unit_economics",
         "technical_feasibility",
@@ -288,11 +299,15 @@ def build_prompt(job: StageJob, prior: list[dict[str, str]], *, web_search: bool
         lines.extend(_exclusion_instructions())
     if key == "market_landscape":
         lines.extend(_landscape_instructions())
+    if key == "differentiator":
+        lines.extend(_differentiator_instructions())
     if key == "competitor_scan":
         lines.extend(_stage_02_pricing_instructions())
         lines.append("Use the market landscape findings when they are provided. Go deeper on competitors than that earlier stage.")
     if key in {"icp", "unit_economics", "technical_feasibility", "risk_legal"}:
         lines.append("Use the market landscape findings when they are provided: market size, demand drivers, technologies, and dependencies.")
+    if key in {"unit_economics", "technical_feasibility", "go_to_market", "risk_legal"}:
+        lines.append("Use the key differentiator findings when they are provided: chosen advantages, weak assumptions, and MVP proposals.")
     if web_search:
         lines.extend(
             [
@@ -843,6 +858,12 @@ class StageWorker:
         business = _landscape_business_context(self.settings, job)
         if business:
             prompt = business + "\n\n" + prompt
+        challenge = _differentiator_context(self.settings, job)
+        if challenge:
+            prompt = challenge + "\n\n" + prompt
+        later = _differentiator_notes(self.settings, job)
+        if later:
+            prompt += "\n\nKey differentiator findings from the earlier stage:\n" + later
         result = self.gemini.generate(prompt, web_search=use_search)
         if not result.ok:
             self._fail(run_id, job, result.error or "Gemini call failed")
@@ -881,6 +902,7 @@ class StageWorker:
         )
         _post_pricing_card_summary(self.settings, self.vikunja, job)
         _post_landscape_card_summary(self.settings, self.vikunja, job)
+        _post_differentiator_card_summary(self.settings, self.vikunja, job)
         notes = publish_stage_writeup(
             self.vikunja,
             task_id=job.task_id,
@@ -1071,6 +1093,117 @@ def _landscape_instructions() -> list[str]:
     ]
 
 
+def _differentiator_instructions() -> list[str]:
+    example = {
+        "differentiators": [
+            {
+                "id": "diff-001",
+                "name": "Example advantage",
+                "type": "novel_delivery_or_ux",
+                "source": "Stage 01",
+                "impact_rating": "medium",
+                "recommendation": "strengthen",
+                "trend_check": "Growing in Stage 02, not yet common in Stage 03",
+            }
+        ],
+        "assumptions": [
+            {
+                "id": "asm-001",
+                "differentiator_id": "diff-001",
+                "statement": "Customers would prefer this delivery method.",
+                "verdict": "unknown",
+                "evidence": "No direct study yet",
+                "confidence": "low",
+                "test_plan": "Check public reviews and search trends first",
+            }
+        ],
+        "analogs": [
+            {
+                "id": "ana-001",
+                "differentiator_id": "diff-001",
+                "case_name": "Example historical case",
+                "outcome": "did not pay off",
+                "lesson": "Preference was assumed, not measured",
+                "source_url": "https://example.test/case",
+            }
+        ],
+        "mvp_proposals": [
+            {
+                "id": "mvp-001",
+                "differentiator_id": "diff-001",
+                "assumption_id": "asm-001",
+                "scope": "Offer the method to 20 existing customers",
+                "success_metric": "At least 8 choose it",
+                "time_estimate": "2 weeks",
+                "cost_estimate": "under $500",
+                "ecosystem": "one neighborhood",
+            }
+        ],
+        "alternatives": [
+            {
+                "id": "diff-alt-001",
+                "name": "Example alternative",
+                "type": "cost_structure",
+                "source": "competitor gap",
+            }
+        ],
+    }
+    return [
+        "",
+        "Take a challenger role. Do not use a harsher label in the write-up.",
+        "After the write-up, add one fenced JSON block named differentiator_data.",
+        "Use exactly these keys. Do not rename them.",
+        "differentiators: id, name, type, source, impact_rating, recommendation, trend_check.",
+        "assumptions: id, differentiator_id, statement, verdict, evidence, confidence, test_plan.",
+        "analogs: id, differentiator_id, case_name, outcome, lesson, source_url.",
+        "mvp_proposals: id, differentiator_id, assumption_id, scope, success_metric, time_estimate, cost_estimate, ecosystem.",
+        "alternatives: id, name, type, source.",
+        "```json differentiator_data",
+        json.dumps(example, indent=2),
+        "```",
+    ]
+
+
+def _differentiator_context(settings: Settings, job: StageJob) -> str:
+    from gatekeeper import stage_key
+
+    if stage_key(job.stage) != "differentiator":
+        return ""
+    try:
+        from decision_gate import _tracker_for_job
+        from differentiator_stage import differentiator_business_context
+    except Exception:
+        return ""
+    tracker = _tracker_for_job(settings, job)
+    if tracker is None:
+        return ""
+    try:
+        return differentiator_business_context(tracker)
+    except Exception:
+        logger.exception("differentiator context could not be read")
+        return ""
+
+
+def _differentiator_notes(settings: Settings, job: StageJob) -> str:
+    from gatekeeper import stage_key
+
+    if stage_key(job.stage) not in {"unit_economics", "technical_feasibility", "go_to_market", "risk_legal"}:
+        return ""
+    try:
+        from decision_gate import _tracker_for_job
+        from differentiator_stage import differentiator_prompt_notes
+    except Exception:
+        return ""
+    tracker = _tracker_for_job(settings, job)
+    if tracker is None:
+        return ""
+    try:
+        return differentiator_prompt_notes(tracker)[:4000]
+    except Exception:
+        logger.exception("differentiator notes could not be read")
+        return ""
+
+
 def _landscape_business_context(settings: Settings, job: StageJob) -> str:
     from gatekeeper import stage_key
 
@@ -1191,6 +1324,27 @@ def _exclusion_instructions() -> list[str]:
         "",
         "Read approved exclusion decisions for this product. Do not propose a gap or offer that breaks an approved exclusion.",
     ]
+
+
+def _post_differentiator_card_summary(settings: Settings, vikunja: VikunjaClient | None, job: StageJob) -> None:
+    from gatekeeper import stage_key
+
+    if stage_key(job.stage) != "differentiator" or vikunja is None or not vikunja.enabled:
+        return
+    if getattr(settings, "factory_decision_gate", False):
+        return
+    try:
+        from decision_gate import _tracker_for_job
+        from differentiator_stage import differentiator_card_summary
+    except Exception:
+        logger.exception("differentiator card summary could not be imported")
+        return
+    tracker = _tracker_for_job(settings, job)
+    if tracker is None:
+        return
+    summary = differentiator_card_summary(tracker)
+    if summary and not vikunja.add_comment(job.task_id, summary):
+        logger.warning("differentiator card summary failed for task %s", job.task_id)
 
 
 def _post_landscape_card_summary(settings: Settings, vikunja: VikunjaClient | None, job: StageJob) -> None:
