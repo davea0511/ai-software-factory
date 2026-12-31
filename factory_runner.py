@@ -52,6 +52,7 @@ from stage_executor import (
 logger = logging.getLogger("factory_runner")
 
 TASK_EVENTS = {"task.created", "task.updated"}
+COMMENT_EVENTS = {"task.comment.created", "task.comment.edited"}
 
 
 def sign_body(secret: str, body: bytes) -> str:
@@ -190,7 +191,7 @@ def _process_webhook(app: FastAPI, body: bytes, header: str | None) -> tuple[JSO
         if claim == "duplicate":
             return JSONResponse({"status": "duplicate", "event_id": event_id}, status_code=202), None
         try:
-            result = _dispatch(settings, gate, event_name, task, doer)
+            result = _dispatch(settings, gate, event_name, task, doer, payload, app.state.gemini)
         except GatekeeperError:
             store.delete_event(event_id)
             logger.exception("webhook handling failed for event %s", event_name)
@@ -205,7 +206,10 @@ def _process_webhook(app: FastAPI, body: bytes, header: str | None) -> tuple[JSO
     for key in ("action", "track", "stage"):
         if result.get(key):
             body_out[key] = result[key]
-    return JSONResponse(body_out, status_code=202), _queued_stage_job(result, task)
+    job = _queued_stage_job(result, task)
+    if job is None:
+        job = result.get("stage_job") if isinstance(result.get("stage_job"), StageJob) else None
+    return JSONResponse(body_out, status_code=202), job
 
 
 def _dispatch(
@@ -214,13 +218,21 @@ def _dispatch(
     event_name: str,
     task: dict | None,
     doer: str | None,
+    payload: dict | None = None,
+    gemini: Any = None,
 ) -> dict[str, Any]:
     if doer and doer.casefold() == settings.hermes_bot_username.casefold():
         logger.info("dropped hermes-bot event %s", event_name)
         return {"status": "ignored", "action": "hermes_bot"}
+    if event_name in COMMENT_EVENTS and getattr(settings, "factory_decision_gate", False):
+        return _dispatch_gate_comment(settings, gate, payload or {}, task, doer, gemini)
     if event_name not in TASK_EVENTS or not isinstance(task, dict):
         logger.info("ignored event %s", event_name or "unknown")
         return {"status": "ignored", "action": event_name or "unknown"}
+    if getattr(settings, "factory_decision_gate", False):
+        gate_result = _dispatch_gate_label(settings, gate, task, doer, gemini)
+        if gate_result is not None:
+            return gate_result
     outcome = gate.handle_task(task)
     logger.info(
         "event %s task=%s action=%s stage=%s",
@@ -235,6 +247,57 @@ def _dispatch(
         "track": outcome.track,
         "stage": outcome.stage,
     }
+
+
+def _dispatch_gate_comment(
+    settings: Settings,
+    gate: Gatekeeper,
+    payload: dict,
+    task: dict | None,
+    doer: str | None,
+    gemini: Any = None,
+) -> dict[str, Any]:
+    from decision_gate import comment_text_from_payload, handle_gate_decision, parse_gate_command
+
+    decision = parse_gate_command(comment_text_from_payload(payload))
+    if decision is None:
+        return {"status": "ignored", "action": "comment"}
+    if not isinstance(task, dict):
+        return {"status": "ignored", "action": "comment"}
+    job = handle_gate_decision(
+        settings=settings,
+        gemini=gemini or gemini_from_settings(settings),
+        vikunja=gate.vikunja,
+        stage_worker=None,
+        task=task,
+        decision=decision,
+        decided_by=doer or "David Austin",
+    )
+    return {"status": "accepted", "action": f"gate_{decision.action}", "stage_job": job}
+
+
+def _dispatch_gate_label(
+    settings: Settings,
+    gate: Gatekeeper,
+    task: dict,
+    doer: str | None,
+    gemini: Any = None,
+) -> dict[str, Any] | None:
+    from decision_gate import handle_gate_decision, parse_gate_labels
+
+    decision = parse_gate_labels(task)
+    if decision is None:
+        return None
+    job = handle_gate_decision(
+        settings=settings,
+        gemini=gemini or gemini_from_settings(settings),
+        vikunja=gate.vikunja,
+        stage_worker=None,
+        task=task,
+        decision=decision,
+        decided_by=doer or "David Austin",
+    )
+    return {"status": "accepted", "action": f"gate_{decision.action}", "stage_job": job}
 
 
 def _queued_stage_job(result: dict[str, Any], task: dict | None) -> StageJob | None:

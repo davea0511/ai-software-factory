@@ -163,6 +163,7 @@ class Settings:
     product_repos_dir: str = ""
     product_git_sync: bool = False
     product_repo_map: str = ""
+    factory_decision_gate: bool = False
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -210,6 +211,11 @@ class Settings:
                 default=False,
             ),
             product_repo_map=_optional_env("PRODUCT_REPO_MAP"),
+            factory_decision_gate=_parse_gemini_flag(
+                "FACTORY_DECISION_GATE",
+                os.environ.get("FACTORY_DECISION_GATE", ""),
+                default=False,
+            ),
         )
 
 
@@ -687,6 +693,102 @@ class VikunjaClient:
             return False
         logger.info("vikunja attachment uploaded for task %s", task_id)
         return True
+
+    def ensure_bucket(self, project_id: int, view_id: int, title: str) -> tuple[int | None, str]:
+        """Return a bucket id, creating the column when the token is allowed to."""
+        existing = self.find_bucket_id(project_id, view_id, title)
+        if existing is not None:
+            return existing, ""
+        if not self.enabled:
+            return None, "Vikunja API URL or token is unset."
+        response = self._request(
+            "PUT",
+            f"/projects/{project_id}/views/{view_id}/buckets",
+            json={"title": title},
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        if response is None:
+            return None, "Vikunja create-column request failed."
+        if response.status_code in {401, 403}:
+            return None, (
+                "Vikunja refused to create the column. Grant views_buckets_create "
+                "to the hermes-bot token, or add the Killed column yourself."
+            )
+        if response.status_code not in {200, 201}:
+            return None, f"Vikunja create-column failed: HTTP {response.status_code}."
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        bucket_id = payload.get("id") if isinstance(payload, dict) else None
+        if isinstance(bucket_id, int) and bucket_id > 0:
+            return bucket_id, ""
+        found = self.find_bucket_id(project_id, view_id, title)
+        if found is not None:
+            return found, ""
+        return None, "Vikunja created the column but did not return its id."
+
+    def find_bucket_id(self, project_id: int, view_id: int, stage: str) -> int | None:
+        """Find a Kanban bucket id by stage title."""
+        payload = self._get(f"/projects/{project_id}/views/{view_id}/tasks")
+        rows: list = []
+        if isinstance(payload, list):
+            rows = payload
+        elif isinstance(payload, dict):
+            nested = payload.get("buckets") or payload.get("data") or []
+            if isinstance(nested, list):
+                rows = nested
+        wanted = identify_stage(stage)
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            title = row.get("title") if isinstance(row.get("title"), str) else ""
+            identified = identify_stage(title)
+            if wanted and identified == wanted:
+                bucket_id = row.get("id")
+                if isinstance(bucket_id, int) and bucket_id > 0:
+                    return bucket_id
+            if title.strip().casefold() == stage.strip().casefold():
+                bucket_id = row.get("id")
+                if isinstance(bucket_id, int) and bucket_id > 0:
+                    return bucket_id
+        return None
+
+    def move_task_to_bucket(
+        self,
+        project_id: int,
+        view_id: int,
+        bucket_id: int,
+        task_id: int,
+    ) -> tuple[bool, str]:
+        """Move a card. Needs the Vikunja permission views_buckets_tasks_update."""
+        if not self.enabled:
+            return False, "Vikunja API URL or token is unset."
+        response = self._request(
+            "POST",
+            f"/projects/{project_id}/views/{view_id}/buckets/{bucket_id}/tasks",
+            json={"task_id": task_id},
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        if response is None:
+            return False, "Vikunja move request failed."
+        if response.status_code in {200, 201}:
+            logger.info("vikunja moved task %s to bucket %s", task_id, bucket_id)
+            return True, ""
+        if response.status_code in {401, 403}:
+            return False, (
+                "Vikunja refused the card move. Grant views_buckets_tasks_update "
+                "to the hermes-bot token."
+            )
+        return False, f"Vikunja move failed: HTTP {response.status_code}."
 
     def bucket_task_count(self, project_id: int, view_id: int, bucket_id: int) -> int | None:
         """Count tasks already in one bucket.

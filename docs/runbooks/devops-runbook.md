@@ -23,7 +23,7 @@ Deferred work, including backup encryption and the Telegram placeholder guards i
 Redeploy from this repo after a code change (leave the unit stopped if a secret still starts with `CHANGE_ME`):
 
 ```bash
-install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py stage_executor.py backfill_artifact.py product_tracker.py pricing_db.py /srv/factory/
+install -o hermes -g hermes -m 0755 factory_runner.py gatekeeper.py stage_executor.py backfill_artifact.py product_tracker.py pricing_db.py decision_gate.py /srv/factory/
 mkdir -p /srv/factory/schema /srv/factory/repos
 install -o hermes -g hermes -m 0644 schema/PRODUCT_STATE_SCHEMA.yaml /srv/factory/schema/PRODUCT_STATE_SCHEMA.yaml
 chown hermes:hermes /srv/factory/schema /srv/factory/repos
@@ -59,6 +59,11 @@ systemctl enable --now factory-runner.service
 | `PRODUCT_GIT_SYNC` | Optional. Default `false`. When `true`, the product tracker pushes after each local commit. A failed push keeps the local commit and sets `pending_push: true`. |
 | `PRODUCT_REPO_MAP` | Optional JSON object or `task:slug` pairs that map a Vikunja task id or identifier to a product slug. |
 | `FACTORY_ENV_FILE` | Optional. The `product_tracker.py` CLI loads this file, default `/srv/factory/.env`, without overriding variables already set in the environment. |
+| `FACTORY_DECISION_GATE` | Optional. Default `false`. When `true`, Track A stages write a Gemini gate memo and wait for a `/gate` comment. |
+| `COMPETITOR_LARGE_CAP` | Optional. Default `20`. Maximum large or well-known competitors kept in a Stage 02 scan. |
+| `COMPETITOR_SMALL_CAP` | Optional. Default `20`. Maximum smaller competitors kept in a Stage 02 scan. |
+| `FEATURE_REQUISITE_THRESHOLD_PCT` | Optional. Default `30`. A feature is requisite when prevalence is strictly above this percent. |
+| `FEATURE_TABLE_STAKES_THRESHOLD_PCT` | Optional. Default `80`. Prevalence at or above this percent is table stakes. |
 | `FACTORY_BIND_HOST` / `FACTORY_BIND_PORT` | Code default `127.0.0.1` and `8001`. On `thetick`, `.env` sets `FACTORY_BIND_HOST=0.0.0.0`. Port 8001 stays closed to the public internet. The csf rule is `tcp|in|d=8001|s=172.18.0.0/16` (Docker bridge only). |
 
 Webhook results: missing signature or unusable secret -> **401**; signature present but wrong -> **403**; verified event -> **202** (duplicates and `hermes-bot` included). `GET /healthz` returns `{"status":"ok","service":"factory_runner"}`.

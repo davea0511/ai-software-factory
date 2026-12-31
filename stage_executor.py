@@ -259,6 +259,9 @@ def build_prompt(job: StageJob, prior: list[dict[str, str]], *, web_search: bool
             snippet = (item.get("summary") or item.get("output") or "").strip()
             lines.append(f"- {item.get('stage')}: {snippet[:500]}")
     lines.extend(["", "Stage assignment:", brief])
+    if job.track == "A" and job.stage[:2] in {"01", "02", "03", "04", "05", "06", "07"}:
+        lines.extend(_stage_outputs_instructions())
+        lines.extend(_exclusion_instructions())
     if job.stage == "02. Market & Competitor Wide Scan":
         lines.extend(_stage_02_pricing_instructions())
     if web_search:
@@ -733,6 +736,15 @@ class StageWorker:
         if not is_automated_stage(job.stage):
             logger.info("skipping non-automated stage %s for task %s", job.stage, job.task_id)
             return
+        try:
+            from decision_gate import product_is_terminated
+        except Exception:
+            product_is_terminated = None  # type: ignore[assignment]
+        if product_is_terminated and product_is_terminated(
+            self.settings, job.task_id, job.identifier, job.title
+        ):
+            logger.info("skipping terminated product task %s", job.task_id)
+            return
         with self.store.lock:
             active = self.store.active_stage_run(job.task_id, job.stage)
             if active is not None:
@@ -823,6 +835,15 @@ class StageWorker:
             source_count=len(result.sources),
             event_key=f"stage-run:{run_id}:succeeded",
         )
+        _write_decision_gate_memo(
+            self.settings,
+            self.gemini,
+            self.vikunja,
+            job,
+            artifact_text,
+            event_key=f"stage-run:{run_id}:succeeded",
+        )
+        _post_pricing_card_summary(self.settings, self.vikunja, job)
         notes = publish_stage_writeup(
             self.vikunja,
             task_id=job.task_id,
@@ -925,6 +946,9 @@ def _stage_02_pricing_instructions() -> list[str]:
         "- Never mix one-time prices with recurring monthly prices. Normalize recurring prices to a monthly amount. Keep usage-based, hybrid, and custom-quote prices in their own distributions.",
         "- If competitors split into product-type or market-segment groups whose prices are tighter than the combined pool, show the same stats for each group, still within one pricing basis.",
         "- Show actual numbers for up to 5 featured competitors: the 3 largest companies when size is known, the highest-priced competitor, and the lowest-priced competitor. Deduplicate if one company is both large and high or low priced.",
+        "- Aim to collect up to COMPETITOR_LARGE_CAP large or well-known competitors first (default 20), then up to COMPETITOR_SMALL_CAP smaller competitors (default 20). Report counts per tier: large_well_known, smaller, unclassified.",
+        "- Set competitor_tier to large_well_known, smaller, or unclassified, and give tier_basis.",
+        "- Include a feature matrix: a features list and plan_features rows with coverage full, partial, none, or unknown. Partial counts as having the feature.",
         "- For each competitor, collect size signals when they are public: estimated revenue, employee count, funding, and market cap. If none of those are known, say size unknown and do not label anyone largest.",
         "- For each featured competitor include the company name, an executive summary of the company, the product, the value proposition, estimated market cap, and the target customer.",
         "- After the write-up, add an optional fenced JSON block named pricing_data so the factory can store every scraped competitor in pricing.db.",
@@ -945,7 +969,8 @@ def _stage_02_pricing_instructions() -> list[str]:
         '      "funding": "Unknown or a USD estimate",',
         '      "target_customer": "Who they sell to",',
         '      "size_rank": 1,',
-        '      "is_top_3_largest": true,',
+        '      "competitor_tier": "large_well_known",',
+        '      "tier_basis": "market leader",',
         '      "source_url": "https://example.test/pricing",',
         '      "pricing_scenarios": [',
         "        {",
@@ -963,7 +988,69 @@ def _stage_02_pricing_instructions() -> list[str]:
         "```",
         "- scenario_type must be one of: one_time, recurring, tiered, usage_based, hybrid, freemium_or_trial, custom_quote.",
         "- If you cannot collect structured pricing, omit the pricing_data block. Do not invent a fake JSON block.",
+        "- Inside pricing_data also include features and plan_features when you can support them.",
     ]
+
+
+def _stage_outputs_instructions() -> list[str]:
+    return [
+        "",
+        "After the write-up, add a fenced JSON block named stage_outputs with keys metrics, decisions, and open_questions.",
+        "metrics items use name, value, unit, source, source_url, and confidence (high, medium, low, or unknown).",
+        "Use this fence exactly:",
+        "```json stage_outputs",
+        '{"metrics": [], "decisions": [], "open_questions": []}',
+        "```",
+    ]
+
+
+def _exclusion_instructions() -> list[str]:
+    return [
+        "",
+        "Read approved exclusion decisions for this product. Do not propose a gap or offer that breaks an approved exclusion.",
+    ]
+
+
+def _post_pricing_card_summary(settings: Settings, vikunja: VikunjaClient | None, job: StageJob) -> None:
+    """List requisite features on the Stage 02 card, even when the gate is off."""
+    if job.stage != "02. Market & Competitor Wide Scan" or vikunja is None or not vikunja.enabled:
+        return
+    if getattr(settings, "factory_decision_gate", False):
+        return
+    try:
+        from decision_gate import _pricing_card_summary, _tracker_for_job
+    except Exception:
+        logger.exception("pricing card summary could not be imported")
+        return
+    tracker = _tracker_for_job(settings, job)
+    if tracker is None:
+        return
+    summary = _pricing_card_summary(tracker, job.stage)
+    if summary and not vikunja.add_comment(job.task_id, summary):
+        logger.warning("pricing card summary failed for task %s", job.task_id)
+
+
+def _write_decision_gate_memo(
+    settings: Settings,
+    gemini: GeminiClient,
+    vikunja: VikunjaClient | None,
+    job: StageJob,
+    artifact_text: str,
+    event_key: str | None = None,
+) -> None:
+    try:
+        from decision_gate import after_track_a_stage
+    except Exception:
+        logger.exception("decision gate could not be imported")
+        return
+    after_track_a_stage(
+        settings=settings,
+        gemini=gemini,
+        vikunja=vikunja,
+        job=job,
+        artifact_text=artifact_text,
+        event_key=event_key,
+    )
 
 
 def _track_stage(
