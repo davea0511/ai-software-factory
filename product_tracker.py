@@ -32,7 +32,7 @@ from competitor_db import PricingDatabase, default_competitor_db_path, parse_pri
 
 logger = logging.getLogger("product_tracker")
 
-SCHEMA_VERSION = "1.5.0"
+SCHEMA_VERSION = "1.5.1"
 DEFAULT_REPOS_DIR = "/srv/factory/repos"
 DEFAULT_ENV_FILE = "/srv/factory/.env"
 DEFAULT_OWNER = "David Austin"
@@ -295,6 +295,8 @@ def default_product_state(
         "product_id": product_id or clean_slug,
         "slug": clean_slug,
         "name": name.strip() or clean_slug,
+        "description": "",
+        "analysis_focus": "",
         "owner": owner.strip() or DEFAULT_OWNER,
         "created_at": now,
         "updated_at": now,
@@ -913,7 +915,12 @@ class ProductTracker:
     def copy_discovery_writeup(self, stage: str, text: str) -> str:
         discovery = self.repo / "docs" / "discovery"
         discovery.mkdir(parents=True, exist_ok=True)
-        filename = _SAFE_FILE.sub("-", stage).strip("-").lower() + ".md"
+        from gatekeeper import stage_key
+
+        if stage_key(stage) == "market_landscape":
+            filename = "02-market-landscape-trends.md"
+        else:
+            filename = _SAFE_FILE.sub("-", stage).strip("-").lower() + ".md"
         path = discovery / filename
         path.write_text(text, encoding="utf-8")
         return f"docs/discovery/{filename}"
@@ -1099,11 +1106,18 @@ class ProductTracker:
         stage = "02. Market Landscape & Trends"
         entry = (state.get("stages") or {}).get(stage) or empty_stage_progress()
         if entry.get("status") == "succeeded" and entry.get("artifact_path"):
-            return state
+            self.remove_stray_landscape_copy()
+            self.post_landscape_card_summary()
+            return self.load_state()
         previous_stage = str(state.get("current_stage") or "")
         gemini = GeminiClient(os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"))
         job = StageJob(0, str(state.get("product_id") or ""), str(state.get("name") or ""), "", "A", stage)
+        from landscape_stage import landscape_business_context
+
         prompt = build_prompt(job, [], web_search=True)
+        context = landscape_business_context(self)
+        if context:
+            prompt = context + "\n\n" + prompt
         result = gemini.generate(prompt, web_search=True)
         text = result.text if result.ok else "SUMMARY: Landscape backfill did not return text.\n"
         self.record_stage(stage, "succeeded" if result.ok else "failed", summary="Landscape backfill.", artifact_text=text, track="A")
@@ -1111,8 +1125,130 @@ class ProductTracker:
         if previous_stage and previous_stage != stage:
             state["current_stage"] = previous_stage
             self.append_activity("backfill", "landscape stage recorded without moving the card")
-            return self.commit_and_sync("product: landscape backfill", state)
-        return state
+            state = self.commit_and_sync("product: landscape backfill", state)
+        self.remove_stray_landscape_copy()
+        self.post_landscape_card_summary()
+        self._maybe_write_landscape_gate_memo(text)
+        return self.load_state()
+
+    def reparse_landscape(self) -> dict[str, Any]:
+        """Rebuild the landscape DB and report from saved raw output. Does not call Gemini."""
+        from landscape_stage import find_saved_landscape_output
+
+        text = find_saved_landscape_output(self)
+        if not text:
+            raise ProductTrackerError(
+                "Saved landscape output was not found. The raw stage write-up was not saved, so it cannot be reparsed."
+            )
+        previous = str(self.load_state().get("current_stage") or "")
+        self.ingest_landscape(text)
+        state = self.load_state()
+        entry = (state.get("stages") or {}).get("02. Market Landscape & Trends")
+        if isinstance(entry, dict):
+            entry["artifact_path"] = "docs/discovery/02-market-landscape-trends.md"
+        if previous:
+            state["current_stage"] = previous
+        self.append_activity("reparse", "landscape output reparsed without calling Gemini")
+        state = self.commit_and_sync("product: reparse landscape", state)
+        self.remove_stray_landscape_copy()
+        self.post_landscape_card_summary()
+        return self.load_state()
+
+    def remove_stray_landscape_copy(self) -> bool:
+        """Remove the slug-named landscape copy when the canonical report exists."""
+        stray = self.repo / "docs" / "discovery" / "02.-market-landscape-trends.md"
+        canonical = self.repo / "docs" / "discovery" / "02-market-landscape-trends.md"
+        if not stray.is_file() or not canonical.is_file():
+            return False
+        if self.git_sync or (self.repo / ".git").exists():
+            tracked = self._git("ls-files", "--error-unmatch", "docs/discovery/02.-market-landscape-trends.md")
+            if tracked.returncode == 0:
+                removed = self._git("rm", "-f", "docs/discovery/02.-market-landscape-trends.md")
+                if removed.returncode != 0:
+                    logger.warning("could not git rm stray landscape copy: %s", removed.stderr.strip())
+                    return False
+            elif stray.exists():
+                stray.unlink()
+        elif stray.exists():
+            stray.unlink()
+        state = self.load_state()
+        entry = (state.get("stages") or {}).get("02. Market Landscape & Trends")
+        if isinstance(entry, dict) and entry.get("artifact_path") == "docs/discovery/02.-market-landscape-trends.md":
+            entry["artifact_path"] = "docs/discovery/02-market-landscape-trends.md"
+            self.save_state(state)
+        return True
+
+    def post_landscape_card_summary(self) -> bool:
+        """Post the landscape card summary. A Vikunja failure does not fail the stage."""
+        try:
+            from gatekeeper import VikunjaClient
+            from landscape_stage import landscape_card_summary
+
+            state = self.load_state()
+            task_id = state.get("vikunja_task_id")
+            if not isinstance(task_id, int) or isinstance(task_id, bool) or task_id <= 0:
+                return False
+            client = VikunjaClient(
+                os.environ.get("VIKUNJA_API_URL", ""),
+                os.environ.get("VIKUNJA_API_TOKEN", ""),
+            )
+            if not client.enabled:
+                return False
+            summary = landscape_card_summary(self)
+            if not summary:
+                return False
+            return bool(client.add_comment(task_id, summary))
+        except Exception:
+            logger.exception("landscape card summary could not be posted")
+            return False
+
+    def _maybe_write_landscape_gate_memo(self, artifact_text: str) -> None:
+        flag = os.environ.get("FACTORY_DECISION_GATE", "").strip().casefold()
+        if flag not in {"1", "true", "yes", "on"}:
+            return
+        try:
+            from decision_gate import after_track_a_stage
+            from gatekeeper import Settings, VikunjaClient
+            from stage_executor import GeminiClient, StageJob
+
+            state = self.load_state()
+            previous_stage = str(state.get("current_stage") or "")
+            previous_blocked = state.get("blocked_on")
+            previous_status = state.get("status")
+            task_id = state.get("vikunja_task_id")
+            settings = Settings(
+                product_repos_dir=str(self.repo.parent),
+                factory_decision_gate=True,
+                vikunja_api_url=os.environ.get("VIKUNJA_API_URL", ""),
+                vikunja_api_token=os.environ.get("VIKUNJA_API_TOKEN", ""),
+                gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
+            )
+            client = VikunjaClient(settings.vikunja_api_url, settings.vikunja_api_token)
+            job = StageJob(
+                int(task_id) if isinstance(task_id, int) else 0,
+                str(state.get("slug") or state.get("product_id") or ""),
+                str(state.get("name") or ""),
+                "",
+                "A",
+                "02. Market Landscape & Trends",
+            )
+            gemini = GeminiClient(settings.gemini_api_key, os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"))
+            after_track_a_stage(
+                settings=settings,
+                gemini=gemini,
+                vikunja=client if client.enabled else None,
+                job=job,
+                artifact_text=artifact_text,
+            )
+            state = self.load_state()
+            if previous_stage and previous_stage != "02. Market Landscape & Trends":
+                state["current_stage"] = previous_stage
+                state["blocked_on"] = previous_blocked
+                if previous_status in {"in_play", "on_hold", "killed", "launched"}:
+                    state["status"] = previous_status
+                self.commit_and_sync("product: landscape gate memo without moving the card", state)
+        except Exception:
+            logger.exception("landscape gate memo could not be written")
 
     def migrate(self) -> dict[str, Any]:
         """Upgrade state and the competitor database in place. Safe to run twice."""
@@ -1126,6 +1262,8 @@ class ProductTracker:
                 state["feature_summary"] = db.feature_summary()
         finally:
             db.close()
+        self.remove_stray_landscape_copy()
+        state = self.load_state()
         detail = f"schema {SCHEMA_VERSION}"
         if renamed:
             detail += "; renamed data/pricing.db to data/competitor.db"
@@ -1444,6 +1582,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     landscape_parser.add_argument("--slug", required=True)
 
+    reparse_parser = sub.add_parser(
+        "reparse-landscape",
+        help="Rebuild the landscape report and database from saved stage output without calling Gemini",
+    )
+    reparse_parser.add_argument("--slug", required=True)
+
     backfill_parser = sub.add_parser("backfill", help="Copy saved stage write-ups into the product repo")
     backfill_parser.add_argument("--slug", required=True)
     backfill_parser.add_argument("--artifacts-dir", required=True)
@@ -1487,6 +1631,8 @@ def main(argv: list[str] | None = None) -> int:
             tracker.migrate()
         elif args.command == "backfill-landscape":
             tracker.backfill_landscape()
+        elif args.command == "reparse-landscape":
+            tracker.reparse_landscape()
         elif args.command == "record-decision":
             tracker.record_decision(
                 topic=args.topic,

@@ -12,6 +12,7 @@ card or advances ``PROJECT_STATE.yaml`` past a gate (ADR-001).
 from __future__ import annotations
 
 import html
+import json
 import logging
 import os
 import random
@@ -839,6 +840,9 @@ class StageWorker:
         landscape = _landscape_notes(self.settings, job)
         if landscape:
             prompt += "\n\nMarket landscape findings from the earlier stage:\n" + landscape
+        business = _landscape_business_context(self.settings, job)
+        if business:
+            prompt = business + "\n\n" + prompt
         result = self.gemini.generate(prompt, web_search=use_search)
         if not result.ok:
             self._fail(run_id, job, result.error or "Gemini call failed")
@@ -975,12 +979,116 @@ def _landscape_instructions() -> list[str]:
         "",
         "Write markdown tables for value-chain players, market size, demand, technologies, and dependencies.",
         "Keep sourced TAM, SAM, and SOM separate from guesses.",
-        "After the write-up, add a fenced JSON block named landscape_data with keys players, market_size, demand, technologies, and dependencies.",
-        "Each factor needs trend (Growing, Stable, Shrinking, or Unknown), evidence, source_url, and confidence (high, medium, or low).",
+        "After the write-up, add one fenced JSON block named landscape_data.",
+        "Use exactly these keys. Do not rename them.",
+        "players items: name, role, classification, trend, evidence, source_url, confidence.",
+        "market_size.tam, market_size.sam, and market_size.som: value, method, sources, guess, trend, confidence, source_url.",
+        "demand and technologies items: name, kind, trend, evidence, source_url, confidence. technologies also use effect.",
+        "dependencies items: name, kind, trend, evidence, source_url, confidence, impact, mitigation.",
+        "kind is the factor type, for example driver, signal, hardware, software_platform, economic, political, or regulatory_legal.",
+        "value is the market-size figure. guess is empty when the figure is sourced, otherwise a short note that it is a guess.",
+        "trend is Growing, Stable, Shrinking, or Unknown. confidence is high, medium, or low.",
         "```json landscape_data",
-        '{"players": [], "market_size": {"tam": {}, "sam": {}, "som": {}}, "demand": [], "technologies": [], "dependencies": []}',
+        json.dumps(
+            {
+                "players": [
+                    {
+                        "name": "Example Host",
+                        "role": "platform owner",
+                        "classification": "other",
+                        "trend": "Growing",
+                        "evidence": "Public pricing page",
+                        "source_url": "https://example.test/host",
+                        "confidence": "medium",
+                    }
+                ],
+                "market_size": {
+                    "tam": {
+                        "value": "$1.2B",
+                        "method": "top-down industry report",
+                        "sources": "Example Research 2026",
+                        "guess": "",
+                        "trend": "Growing",
+                        "confidence": "medium",
+                        "source_url": "https://example.test/tam",
+                    },
+                    "sam": {
+                        "value": "$80M",
+                        "method": "segment share of TAM",
+                        "sources": "Example Research 2026",
+                        "guess": "",
+                        "trend": "Stable",
+                        "confidence": "low",
+                        "source_url": "https://example.test/sam",
+                    },
+                    "som": {
+                        "value": "$2M",
+                        "method": "year-1 reachable share",
+                        "sources": "",
+                        "guess": "early planning guess",
+                        "trend": "Unknown",
+                        "confidence": "low",
+                        "source_url": "",
+                    },
+                },
+                "demand": [
+                    {
+                        "name": "Example demand driver",
+                        "kind": "driver",
+                        "trend": "Growing",
+                        "evidence": "Buyer survey",
+                        "source_url": "https://example.test/demand",
+                        "confidence": "medium",
+                    }
+                ],
+                "technologies": [
+                    {
+                        "name": "Example technology",
+                        "kind": "related",
+                        "effect": "help",
+                        "trend": "Growing",
+                        "evidence": "Vendor release notes",
+                        "source_url": "https://example.test/tech",
+                        "confidence": "medium",
+                    }
+                ],
+                "dependencies": [
+                    {
+                        "name": "Example dependency",
+                        "kind": "regulatory_legal",
+                        "trend": "Stable",
+                        "evidence": "Published rule",
+                        "source_url": "https://example.test/rule",
+                        "confidence": "high",
+                        "impact": "Launch delay",
+                        "mitigation": "Check the rule before launch",
+                    }
+                ],
+            },
+            indent=2,
+        ),
         "```",
     ]
+
+
+def _landscape_business_context(settings: Settings, job: StageJob) -> str:
+    from gatekeeper import stage_key
+
+    if stage_key(job.stage) != "market_landscape":
+        return ""
+    try:
+        from decision_gate import _tracker_for_job
+        from landscape_stage import landscape_business_context
+    except Exception:
+        return ""
+    tracker = _tracker_for_job(settings, job)
+    if tracker is None:
+        return ""
+    try:
+        return landscape_business_context(tracker)
+    except Exception:
+        logger.exception("landscape business context could not be read")
+        return ""
 
 
 def _landscape_notes(settings: Settings, job: StageJob) -> str:
