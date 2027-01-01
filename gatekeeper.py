@@ -45,13 +45,14 @@ TRACKS: dict[str, tuple[str, ...]] = {
         "01. Raw Concept & Thesis",
         "02. Market Landscape & Trends",
         "03. Market & Competitor Wide Scan",
-        "04. ICP & Pain-Point Validation",
-        "05. Unit Economics & Pricing Stress-Test",
-        "06. Technical Feasibility & Moat Audit",
-        "07. Go-to-Market & Distribution Fit",
-        "08. Risk, Legal & Compliance Gate",
-        "09. Human Go/No-Go Review Gate",
-        "10. Graduated to PRD / Archived",
+        "04. Key Differentiator Stress-Test",
+        "05. ICP & Pain-Point Validation",
+        "06. Unit Economics & Pricing Stress-Test",
+        "07. Technical Feasibility & Moat Audit",
+        "08. Go-to-Market & Distribution Fit",
+        "09. Risk, Legal & Compliance Gate",
+        "10. Human Go/No-Go Review Gate",
+        "11. Graduated to PRD / Archived",
     ),
     "B": (
         "01. Backlog & Idea Intake",
@@ -67,7 +68,7 @@ TRACKS: dict[str, tuple[str, ...]] = {
 }
 
 HUMAN_GATES = {
-    "09. Human Go/No-Go Review Gate",
+    "10. Human Go/No-Go Review Gate",
     "04. Human Gate: Contract Sign-Off",
     "07. Human Gate: Diff & Demo Review",
     "09. Mandatory Staging Gate Approval & Release",
@@ -264,6 +265,7 @@ STAGE_KEYS = {
     "raw concept & thesis": "raw_concept",
     "market landscape & trends": "market_landscape",
     "market & competitor wide scan": "competitor_scan",
+    "key differentiator stress-test": "differentiator",
     "icp & pain-point validation": "icp",
     "unit economics & pricing stress-test": "unit_economics",
     "technical feasibility & moat audit": "technical_feasibility",
@@ -273,8 +275,8 @@ STAGE_KEYS = {
     "graduated to prd / archived": "graduated",
 }
 
-# Old Track A titles, used only to remap saved product state.
-TRACK_A_TITLE_REMAP = {
+# 1.4 titles -> 1.5 titles. Used only to remap saved product state.
+TRACK_A_TITLE_REMAP_150 = {
     "02. Market & Competitor Wide Scan": "03. Market & Competitor Wide Scan",
     "03. ICP & Pain-Point Validation": "04. ICP & Pain-Point Validation",
     "04. Unit Economics & Pricing Stress-Test": "05. Unit Economics & Pricing Stress-Test",
@@ -284,6 +286,36 @@ TRACK_A_TITLE_REMAP = {
     "08. Human Go/No-Go Review Gate": "09. Human Go/No-Go Review Gate",
     "09. Graduated to PRD / Archived": "10. Graduated to PRD / Archived",
 }
+
+# 1.5 titles -> 1.6 titles.
+TRACK_A_TITLE_REMAP = {
+    "04. ICP & Pain-Point Validation": "05. ICP & Pain-Point Validation",
+    "05. Unit Economics & Pricing Stress-Test": "06. Unit Economics & Pricing Stress-Test",
+    "06. Technical Feasibility & Moat Audit": "07. Technical Feasibility & Moat Audit",
+    "07. Go-to-Market & Distribution Fit": "08. Go-to-Market & Distribution Fit",
+    "08. Risk, Legal & Compliance Gate": "09. Risk, Legal & Compliance Gate",
+    "09. Human Go/No-Go Review Gate": "10. Human Go/No-Go Review Gate",
+    "10. Graduated to PRD / Archived": "11. Graduated to PRD / Archived",
+}
+
+# Bucket renames, highest current number first, covering a board that skipped 1.5.
+TRACK_A_BUCKET_RENAMES = (
+    ("10. Graduated to PRD / Archived", "11. Graduated to PRD / Archived"),
+    ("09. Graduated to PRD / Archived", "11. Graduated to PRD / Archived"),
+    ("09. Human Go/No-Go Review Gate", "10. Human Go/No-Go Review Gate"),
+    ("08. Human Go/No-Go Review Gate", "10. Human Go/No-Go Review Gate"),
+    ("08. Risk, Legal & Compliance Gate", "09. Risk, Legal & Compliance Gate"),
+    ("07. Risk, Legal & Compliance Gate", "09. Risk, Legal & Compliance Gate"),
+    ("07. Go-to-Market & Distribution Fit", "08. Go-to-Market & Distribution Fit"),
+    ("06. Go-to-Market & Distribution Fit", "08. Go-to-Market & Distribution Fit"),
+    ("06. Technical Feasibility & Moat Audit", "07. Technical Feasibility & Moat Audit"),
+    ("05. Technical Feasibility & Moat Audit", "07. Technical Feasibility & Moat Audit"),
+    ("05. Unit Economics & Pricing Stress-Test", "06. Unit Economics & Pricing Stress-Test"),
+    ("04. Unit Economics & Pricing Stress-Test", "06. Unit Economics & Pricing Stress-Test"),
+    ("04. ICP & Pain-Point Validation", "05. ICP & Pain-Point Validation"),
+    ("03. ICP & Pain-Point Validation", "05. ICP & Pain-Point Validation"),
+    ("02. Market & Competitor Wide Scan", "03. Market & Competitor Wide Scan"),
+)
 
 
 def stage_key(title: str | None) -> str:
@@ -633,6 +665,30 @@ class VikunjaClient:
         if self._owns_http and self._http is not None:
             self._http.close()
             self._http = None
+
+    def create_task(self, project_id: int, title: str, description: str) -> int | None:
+        """Create a task. Returns the new task id, or None when Vikunja refuses."""
+        if not self.enabled:
+            return None
+        response = self._request(
+            "PUT",
+            f"/projects/{project_id}/tasks",
+            json={"title": title, "description": description},
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        if response is None or response.status_code not in {200, 201}:
+            logger.warning("vikunja create task failed")
+            return None
+        try:
+            payload = response.json()
+        except ValueError:
+            return None
+        task_id = payload.get("id") if isinstance(payload, dict) else None
+        return task_id if isinstance(task_id, int) and task_id > 0 else None
 
     def get_task(self, task_id: int) -> dict | None:
         payload = self._get(f"/tasks/{task_id}", params={"expand": "buckets"})

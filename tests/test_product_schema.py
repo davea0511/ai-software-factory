@@ -157,7 +157,7 @@ class ProductStateValidationTests(unittest.TestCase):
         state = default_product_state(slug="tool-library", name="Neighborhood tool library")
         self.assertEqual(validate_product_state(state), [])
         self.assertEqual(state["status"], "in_play")
-        self.assertEqual(state["schema_version"], "1.5.1")
+        self.assertEqual(state["schema_version"], "1.6.0")
         self.assertEqual(state["prd_path"], "docs/PRD.md")
         self.assertIn("02. Market Landscape & Trends", state["stages"])
         self.assertIn("03. Market & Competitor Wide Scan", state["stages"])
@@ -194,7 +194,7 @@ class ProductStateValidationTests(unittest.TestCase):
             {
                 "decision_id": "dec-0001",
                 "date": "2026-12-31T00:00:00Z",
-                "stage": "09. Human Go/No-Go Review Gate",
+                "stage": "10. Human Go/No-Go Review Gate",
                 "is_gate": True,
                 "topic": "Go or no-go",
                 "choice": "Go",
@@ -208,7 +208,7 @@ class ProductStateValidationTests(unittest.TestCase):
                 "name": "waitlist_signups",
                 "value": 40,
                 "unit": "count",
-                "stage": "07. Go-to-Market & Distribution Fit",
+                "stage": "08. Go-to-Market & Distribution Fit",
                 "recorded_at": "2026-12-31T00:00:00Z",
                 "source": "landing page",
             }

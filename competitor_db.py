@@ -223,6 +223,52 @@ CREATE TABLE IF NOT EXISTS market_factors (
     recorded_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS differentiators (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    differentiator_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    type TEXT NOT NULL DEFAULT 'other',
+    source TEXT NOT NULL DEFAULT '',
+    impact_rating TEXT NOT NULL DEFAULT '',
+    recommendation TEXT NOT NULL DEFAULT '',
+    trend_check TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS differentiator_assumptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    assumption_id TEXT NOT NULL DEFAULT '',
+    differentiator_id TEXT NOT NULL DEFAULT '',
+    statement TEXT NOT NULL DEFAULT '',
+    verdict TEXT NOT NULL DEFAULT 'unknown',
+    evidence TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL DEFAULT 'unknown',
+    test_plan TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS differentiator_analogs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    analog_id TEXT NOT NULL DEFAULT '',
+    differentiator_id TEXT NOT NULL DEFAULT '',
+    case_name TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '',
+    lesson TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS mvp_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mvp_id TEXT NOT NULL DEFAULT '',
+    differentiator_id TEXT NOT NULL DEFAULT '',
+    assumption_id TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT '',
+    success_metric TEXT NOT NULL DEFAULT '',
+    time_estimate TEXT NOT NULL DEFAULT '',
+    cost_estimate TEXT NOT NULL DEFAULT '',
+    ecosystem TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'proposed'
+);
+
 CREATE TABLE IF NOT EXISTS exclusion_decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     exclusion_id TEXT NOT NULL,
@@ -857,6 +903,104 @@ class PricingDatabase:
                     ),
                 )
         conn.commit()
+
+    def store_differentiators(self, payload: dict[str, Any]) -> None:
+        conn = self.connect()
+        for table in ("differentiators", "differentiator_assumptions", "differentiator_analogs", "mvp_proposals"):
+            conn.execute(f"DELETE FROM {table}")
+        when = utc_now()
+        for item in payload.get("differentiators") or []:
+            if not isinstance(item, dict):
+                continue
+            conn.execute(
+                """
+                INSERT INTO differentiators (
+                    differentiator_id, name, type, source, impact_rating, recommendation, trend_check, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _text(item.get("id")),
+                    _text(item.get("name")),
+                    _text(item.get("type")) or "other",
+                    _text(item.get("source")),
+                    _text(item.get("impact_rating")),
+                    _text(item.get("recommendation")),
+                    _text(item.get("trend_check")),
+                    when,
+                ),
+            )
+        for item in payload.get("assumptions") or []:
+            if not isinstance(item, dict):
+                continue
+            conn.execute(
+                """
+                INSERT INTO differentiator_assumptions (
+                    assumption_id, differentiator_id, statement, verdict, evidence, confidence, test_plan
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _text(item.get("id")),
+                    _text(item.get("differentiator_id")),
+                    _text(item.get("statement")),
+                    _text(item.get("verdict")) or "unknown",
+                    _text(item.get("evidence")),
+                    _text(item.get("confidence")) or "unknown",
+                    _text(item.get("test_plan")),
+                ),
+            )
+        for item in payload.get("analogs") or []:
+            if not isinstance(item, dict):
+                continue
+            conn.execute(
+                """
+                INSERT INTO differentiator_analogs (
+                    analog_id, differentiator_id, case_name, outcome, lesson, source_url
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _text(item.get("id")),
+                    _text(item.get("differentiator_id")),
+                    _text(item.get("case_name")),
+                    _text(item.get("outcome")),
+                    _text(item.get("lesson")),
+                    _text(item.get("source_url")),
+                ),
+            )
+        for item in payload.get("mvp_proposals") or []:
+            if not isinstance(item, dict):
+                continue
+            conn.execute(
+                """
+                INSERT INTO mvp_proposals (
+                    mvp_id, differentiator_id, assumption_id, scope, success_metric,
+                    time_estimate, cost_estimate, ecosystem, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _text(item.get("id")),
+                    _text(item.get("differentiator_id")),
+                    _text(item.get("assumption_id")),
+                    _text(item.get("scope")),
+                    _text(item.get("success_metric")),
+                    _text(item.get("time_estimate")),
+                    _text(item.get("cost_estimate")),
+                    _text(item.get("ecosystem")),
+                    "proposed",
+                ),
+            )
+        conn.commit()
+
+    def differentiator_card_lines(self) -> list[str]:
+        rows = list(self.connect().execute("SELECT * FROM differentiators ORDER BY id ASC"))
+        lines = []
+        for row in rows[:5]:
+            lines.append(
+                f"{row['differentiator_id']}: {row['name']} — {row['recommendation'] or 'review'} ({row['impact_rating'] or 'impact unknown'})"
+            )
+        mvps = list(self.connect().execute("SELECT mvp_id, scope FROM mvp_proposals ORDER BY id ASC LIMIT 3"))
+        for row in mvps:
+            lines.append(f"MVP {row['mvp_id']}: {row['scope']}")
+        return lines
 
     def landscape_card_lines(self) -> list[str]:
         rows = list(self.connect().execute("SELECT * FROM market_factors ORDER BY id ASC"))

@@ -42,8 +42,10 @@ GATE_ACTIONS = (
     "hold",
     "resume",
     "kill",
+    "adopt",
+    "spawn-mvp",
 )
-REASON_REQUIRED = {"deeper", "pivot", "hold", "kill"}
+REASON_REQUIRED = {"deeper", "pivot", "hold", "kill", "adopt", "spawn-mvp"}
 ACTION_ALIASES = {
     "terminate": "kill",
     "repeat": "deeper",
@@ -52,7 +54,7 @@ ACTION_ALIASES = {
     "pause": "hold",
 }
 GATE_COMMAND = re.compile(
-    r"(?im)^\s*/gate\s+(deeper|pivot|approve-pivot|reject-pivot|proceed|hold|resume|kill|terminate)\b(.*)$"
+    r"(?im)^\s*/gate\s+(deeper|pivot|approve-pivot|reject-pivot|proceed|hold|resume|kill|terminate|adopt|spawn-mvp)\b(.*)$"
 )
 GATE_LABELS = {
     "gate:deeper": "deeper",
@@ -218,6 +220,9 @@ def build_gate_memo_prompt(*, stage: str, title: str, writeup: str) -> str:
             "Give each pattern an id such as pat-0001.",
             f"In Pivot options, cover these dimensions: {dimensions}.",
             "In Recommended decision, pick one of: deeper, pivot, proceed, hold, kill.",
+            "If this stage tested key differentiators, include the differentiator results and any MVP proposals.",
+            "An MVP proposal is only a recommendation. Do not say an MVP was started.",
+            "David can later comment `/gate adopt <differentiator ids> <reason>` or `/gate spawn-mvp <mvp id> <reason>`.",
             "Give the reasoning in plain language.",
             "",
             "After the memo, add a fenced JSON block named gate_memo with keys",
@@ -524,6 +529,12 @@ def handle_gate_decision(
         return None
     if decision.action == "kill":
         _do_kill(tracker, gemini, vikunja, task, decision, decided_by, stage)
+        return None
+    if decision.action == "adopt":
+        _do_adopt(tracker, vikunja, task, decision, decided_by, stage)
+        return None
+    if decision.action == "spawn-mvp":
+        _do_spawn_mvp(tracker, settings, vikunja, task, decision, decided_by, stage)
         return None
     return None
 
@@ -1174,6 +1185,108 @@ def _pivot_options(value: Any) -> list[dict[str, Any]]:
     return rows
 
 
+def _do_adopt(
+    tracker: ProductTracker,
+    vikunja: VikunjaClient | None,
+    task: dict[str, Any],
+    decision: GateDecision,
+    decided_by: str,
+    stage: str,
+) -> None:
+    parts = decision.notes.split()
+    ids = [part for part in parts if part.startswith("diff-")]
+    reason = decision.notes
+    for item in ids:
+        reason = reason.replace(item, "")
+    reason = " ".join(reason.split())
+    if not ids or not reason:
+        if vikunja is not None and vikunja.enabled:
+            vikunja.add_comment(int(task["id"]), "<p>Comment <code>/gate adopt diff-001 &lt;your reason&gt;</code>.</p>")
+        return
+    state = tracker.load_state()
+    state["key_differentiators"] = ids
+    tracker.record_decision(
+        topic="key differentiators",
+        choice="adopt " + ", ".join(ids),
+        rationale=reason,
+        decided_by=decided_by,
+        stage=stage,
+        is_gate=True,
+    )
+    state = tracker.load_state()
+    state["key_differentiators"] = ids
+    tracker.commit_and_sync("product: adopt differentiators", state)
+    prd = tracker.repo / "docs" / "PRD.md"
+    existing = prd.read_text(encoding="utf-8") if prd.is_file() else "# PRD\n"
+    note = "\n\n## Adopted key differentiators\n\n" + "\n".join(f"- {item}" for item in ids) + f"\n\nReason: {reason}\n"
+    if "## Adopted key differentiators" not in existing:
+        prd.write_text(existing.rstrip() + note, encoding="utf-8")
+    if vikunja is not None and vikunja.enabled:
+        vikunja.add_comment(int(task["id"]), "<p>Adopted key differentiators: " + ", ".join(ids) + ".</p>")
+
+
+def _do_spawn_mvp(
+    tracker: ProductTracker,
+    settings: Any,
+    vikunja: VikunjaClient | None,
+    task: dict[str, Any],
+    decision: GateDecision,
+    decided_by: str,
+    stage: str,
+) -> None:
+    parts = decision.notes.split()
+    mvp_id = next((part for part in parts if part.startswith("mvp-")), "")
+    reason = " ".join(part for part in parts if part != mvp_id)
+    if not mvp_id or not reason:
+        if vikunja is not None and vikunja.enabled:
+            vikunja.add_comment(int(task["id"]), "<p>Comment <code>/gate spawn-mvp mvp-001 &lt;your reason&gt;</code>.</p>")
+        return
+    parent = tracker.load_state()
+    slug = f"{parent.get('slug') or 'product'}-{mvp_id}"
+    title = f"MVP {mvp_id} from {parent.get('name') or parent.get('slug')}"
+    description = (
+        f"Spawned from {parent.get('slug')} after `/gate spawn-mvp {mvp_id}`.\n"
+        f"Reason: {reason}\n"
+        "A GitHub repo is needed. Repo creation stays manual for now."
+    )
+    child_task_id = None
+    if vikunja is not None and vikunja.enabled:
+        child_task_id = vikunja.create_task(3, title, description)
+        bucket_id = vikunja.find_bucket_id(3, 20, "01. Raw Concept & Thesis")
+        if child_task_id and bucket_id:
+            vikunja.move_task_to_bucket(3, 20, bucket_id, child_task_id)
+    from product_tracker import init_product
+
+    child = init_product(
+        slug=slug,
+        name=title,
+        repos_dir=str(getattr(settings, "product_repos_dir", "") or tracker.repo.parent),
+        vikunja_project_id=3,
+        vikunja_task_id=child_task_id,
+        git_sync=False,
+    )
+    child_tracker = ProductTracker(child, git_sync=False)
+    child_state = child_tracker.load_state()
+    child_state["parent_product_slug"] = str(parent.get("slug") or "")
+    child_state["parent_task_id"] = parent.get("vikunja_task_id")
+    child_state["repo_needed"] = True
+    child_state["github_repo"] = ""
+    child_tracker.commit_and_sync("product: spawned MVP needs a repo", child_state)
+    tracker.record_decision(
+        topic=f"spawn {mvp_id}",
+        choice=mvp_id,
+        rationale=reason,
+        decided_by=decided_by,
+        stage=stage,
+        is_gate=True,
+    )
+    if vikunja is not None and vikunja.enabled:
+        vikunja.add_comment(
+            int(task["id"]),
+            f"<p>Spawned MVP {mvp_id} as a new Stage 01 card. A GitHub repo is still needed.</p>",
+        )
+
+
 def _pricing_card_summary(tracker: ProductTracker, stage: str) -> str:
     from gatekeeper import stage_key
 
@@ -1181,6 +1294,10 @@ def _pricing_card_summary(tracker: ProductTracker, stage: str) -> str:
         from landscape_stage import landscape_card_summary
 
         return landscape_card_summary(tracker)
+    if stage_key(stage) == "differentiator":
+        from differentiator_stage import differentiator_card_summary
+
+        return differentiator_card_summary(tracker)
     if stage_key(stage) != "competitor_scan":
         return ""
     from competitor_db import PricingDatabase

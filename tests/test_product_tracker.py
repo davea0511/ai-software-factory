@@ -128,7 +128,7 @@ class ProductInitTests(unittest.TestCase):
                 choice="Stay under $40",
                 rationale="SMB median is near $29.",
                 decided_by="David Austin",
-                stage="05. Unit Economics & Pricing Stress-Test",
+                stage="06. Unit Economics & Pricing Stress-Test",
                 quantifiable_impact="target price 29 USD",
             )
             state = tracker.load_state()

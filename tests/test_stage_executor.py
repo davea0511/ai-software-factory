@@ -69,7 +69,7 @@ class StageClassificationTests(unittest.TestCase):
         for stage in HUMAN_GATES:
             self.assertTrue(is_human_gate(stage))
             self.assertFalse(is_automated_stage(stage))
-        self.assertFalse(is_automated_stage("10. Graduated to PRD / Archived"))
+        self.assertFalse(is_automated_stage("11. Graduated to PRD / Archived"))
         self.assertFalse(is_automated_stage("08. Merged & Deployed"))
         self.assertTrue(is_automated_stage("03. Market & Competitor Wide Scan"))
         self.assertTrue(is_automated_stage("02. Modular PRD Drafting"))
@@ -77,11 +77,12 @@ class StageClassificationTests(unittest.TestCase):
             "01. Raw Concept & Thesis",
             "02. Market Landscape & Trends",
             "03. Market & Competitor Wide Scan",
-            "04. ICP & Pain-Point Validation",
-            "05. Unit Economics & Pricing Stress-Test",
-            "06. Technical Feasibility & Moat Audit",
-            "07. Go-to-Market & Distribution Fit",
-            "08. Risk, Legal & Compliance Gate",
+            "04. Key Differentiator Stress-Test",
+            "05. ICP & Pain-Point Validation",
+            "06. Unit Economics & Pricing Stress-Test",
+            "07. Technical Feasibility & Moat Audit",
+            "08. Go-to-Market & Distribution Fit",
+            "09. Risk, Legal & Compliance Gate",
             "01. Backlog & Idea Intake",
             "02. Modular PRD Drafting",
             "03. Contract & Schema Lock",
@@ -99,7 +100,7 @@ class StageClassificationTests(unittest.TestCase):
             [{"stage": "01. Backlog & Idea Intake", "summary": "Intake looks ready.", "output": ""}],
         )
         risk = build_prompt(
-            StageJob(3, "IDEA-1", "Neighborhood tool library", "", "A", "08. Risk, Legal & Compliance Gate"),
+            StageJob(3, "IDEA-1", "Neighborhood tool library", "", "A", "09. Risk, Legal & Compliance Gate"),
             [],
         )
         self.assertIn("Scan the market and competitors", market)
@@ -108,7 +109,7 @@ class StageClassificationTests(unittest.TestCase):
         self.assertIn("Need /healthz", prd)
         self.assertIn("Intake looks ready.", prd)
         self.assertIn("human review gate", risk)
-        self.assertIn("09. Human Go/No-Go Review Gate", risk)
+        self.assertIn("10. Human Go/No-Go Review Gate", risk)
         self.assertIn(EXECUTIVE_SUMMARY_START, market)
         self.assertIn(EXECUTIVE_SUMMARY_END, market)
         self.assertIn("200 words or fewer", market)
@@ -131,7 +132,7 @@ class WebSearchConfigTests(unittest.TestCase):
         for stage in TRACK_A_DISCOVERY_STAGES:
             self.assertTrue(web_search_enabled_for(stage, settings), stage)
         self.assertFalse(web_search_enabled_for("02. Modular PRD Drafting", settings))
-        self.assertFalse(web_search_enabled_for("09. Human Go/No-Go Review Gate", settings))
+        self.assertFalse(web_search_enabled_for("10. Human Go/No-Go Review Gate", settings))
         self.assertFalse(web_search_enabled_for("01. Backlog & Idea Intake", settings))
 
     def test_global_toggle_and_stage_list_override_defaults(self) -> None:
@@ -724,7 +725,7 @@ class StageWebhookTests(unittest.TestCase):
 
     def test_human_gates_do_not_call_gemini_and_do_not_auto_advance(self) -> None:
         cases = (
-            (31, "A", "09. Human Go/No-Go Review Gate", 3),
+            (31, "A", "10. Human Go/No-Go Review Gate", 3),
             (32, "B", "04. Human Gate: Contract Sign-Off", 4),
             (33, "B", "07. Human Gate: Diff & Demo Review", 4),
             (34, "B", "09. Mandatory Staging Gate Approval & Release", 4),
@@ -846,7 +847,7 @@ class StageWebhookTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             app, _repo, _seen = self._app(Path(tmp), handler=handler)
-            body = task_body(stage="06. Technical Feasibility & Moat Audit", identifier="IDEA-0070", task_id=70)
+            body = task_body(stage="07. Technical Feasibility & Moat Audit", identifier="IDEA-0070", task_id=70)
             with TestClient(app) as client:
                 began = time.monotonic()
                 response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
@@ -868,8 +869,8 @@ class StageWebhookTests(unittest.TestCase):
     def test_unchanged_stage_does_not_rerun_gemini(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app, _repo, seen = self._app(Path(tmp), gemini_text="SUMMARY: First pass.\nDone.")
-            first = task_body(stage="04. ICP & Pain-Point Validation", when="2026-12-16T20:00:00Z")
-            again = task_body(stage="04. ICP & Pain-Point Validation", when="2026-12-16T20:05:00Z")
+            first = task_body(stage="05. ICP & Pain-Point Validation", when="2026-12-16T20:00:00Z")
+            again = task_body(stage="05. ICP & Pain-Point Validation", when="2026-12-16T20:05:00Z")
             with TestClient(app) as client:
                 one = client.post("/webhooks/vikunja", content=first, headers=signed_headers(SECRET, first))
                 self.assertTrue(app.state.stage_worker.wait_idle())
@@ -1093,16 +1094,16 @@ class StageWebhookTests(unittest.TestCase):
                 task_id=80,
                 identifier="IDEA-0080",
                 title="Neighborhood tool library",
-                stage="08. Risk, Legal & Compliance Gate",
+                stage="09. Risk, Legal & Compliance Gate",
             )
             with TestClient(app) as client:
                 response = client.post("/webhooks/vikunja", content=body, headers=signed_headers(SECRET, body))
             self.assertEqual(response.status_code, 202)
             self.assertTrue(app.state.stage_worker.wait_idle())
             self.assertTrue(any(b"human gate" in item.lower() for item in seen["telegram"]))
-            self.assertTrue(any(b"09. Human Go/No-Go Review Gate" in item for item in seen["telegram"]))
+            self.assertTrue(any(b"10. Human Go/No-Go Review Gate" in item for item in seen["telegram"]))
             state = read_state(repo)
-            self.assertEqual(state["active_task"]["stage"], "08. Risk, Legal & Compliance Gate")
+            self.assertEqual(state["active_task"]["stage"], "09. Risk, Legal & Compliance Gate")
             self.assertFalse(state["recovery_flags"]["needs_human_gate"])
             close_app(app)
 
